@@ -407,7 +407,7 @@ BOOL LoadImageFile(LPCWSTR pwszFilePath)
 	LARGE_INTEGER liFileSize = { 0 };
 	if (!GetFileSizeEx(hFile, &liFileSize) || liFileSize.QuadPart > (LONGLONG)sizeof(byteMemDat))
 	{
-		//バッファ(最大64MB+ECC)より大きいファイルは読まない
+		//バッファ(最大128MB+ECC)より大きいファイルは読まない
 		TCHAR strBuf[512] = { 0 };
 		LoadString(hInst, IDS_NOTSUPPORTOVER8MB, strBuf, sizeof(strBuf) / sizeof(strBuf[0]));
 		MessageBox(m_hWnd, strBuf, szTitle, MB_OK);
@@ -492,7 +492,7 @@ BOOL ReadFromCard()
 		//プログレスバー更新
 		SetProgressBar(pages);
 
-		//64MB以上だったら読まない
+		//128MB以上だったら読まない
 		if (((unsigned long long)pages * ((unsigned long long)pagesize + eccsize)) > sizeof(byteMemDat))
 		{
 			res = FALSE;
@@ -584,7 +584,7 @@ BOOL WriteToFile()
 				int srcblocksize = srcpagesize * byteMemDat.Superblock.pages_per_block;	//ブロックサイズはpagesize*pages_per_block
 				int srccardsize = srcblocksize * srcblocks;
 
-				//イメージファイルが64MB以上だったら書かない
+				//イメージファイルが128MB以上だったら書かない
 				if (srccardsize <= sizeof(byteMemDat))
 				{
 					DWORD BytesWrite;
@@ -855,7 +855,7 @@ BOOL WriteToCard()
 		int srcblocksize = srcpagesize * byteMemDat.Superblock.pages_per_block;	//ブロックサイズはpagesize*pages_per_block
 		int srccardsize = srcblocksize * srcblocks;
 
-		//イメージファイルが64MB以上だったら書かない
+		//イメージファイルが128MB以上だったら書かない
 		if (srccardsize <= sizeof(byteMemDat))
 		{
 			//書き込む先のカード情報取得
