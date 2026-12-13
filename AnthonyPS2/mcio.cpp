@@ -4729,6 +4729,13 @@ int mcio_mcCopySavesFromImage(const uint8_t *img, uint64_t len,
 
 /* what went wrong in the last failed block write, for the error message */
 static char mcio_copy_problem[640] = "";
+static char mcio_copy_note[256] = "";	/* a recovery that was needed, even if the copy then worked */
+
+int mcio_mcLastCopyNote(char *out, int outsize)
+{
+	snprintf(out, outsize, "%s", mcio_copy_note);
+	return mcio_copy_note[0] != 0;
+}
 
 /* write a block's pages (skipping blank ones) to the real card */
 static int stg_write_pages(int blk, uint8_t *content)
@@ -4841,29 +4848,65 @@ static void stg_probe_erase(int blk, char *out, int outsize)
 	len += snprintf(out + len, outsize - len, "; 82 -> got %d [%04X %02X %02X %02X %02X]",
 		rd, read_le_uint16((uint8_t *)&io->dev_data), io->mc_data[0], io->mc_data[1], io->mc_data[2], io->mc_data[3]);
 
-	memset(io->mc_data, 0, 4);
-	io->mc_data[0] = 0x81;
-	io->mc_data[1] = 0x12;
-	io->mc_data_len = 4;
-	append_le_uint16((uint8_t *)&io->dev_data, 0x42aa);
-	w = usbd_bulk_write(stg_io, io->mc_data_len + USBIO_DATA_HDRLEN);
-	rd = usbd_bulk_read(stg_io, sizeof(stg_io));
-	snprintf(out + len, outsize - len, "; 12 -> got %d [%04X %02X %02X %02X %02X]",
-		rd, read_le_uint16((uint8_t *)&io->dev_data), io->mc_data[0], io->mc_data[1], io->mc_data[2], io->mc_data[3]);
+	int polls = 0, first = -1;
+	do {	/* wait for the erase to finish, like Sony's routine (up to 100 status checks) */
+		memset(io->mc_data, 0, 4);
+		io->mc_data[0] = 0x81;
+		io->mc_data[1] = 0x12;
+		io->mc_data_len = 4;
+		append_le_uint16((uint8_t *)&io->dev_data, 0x42aa);
+		w = usbd_bulk_write(stg_io, io->mc_data_len + USBIO_DATA_HDRLEN);
+		rd = usbd_bulk_read(stg_io, sizeof(stg_io));
+		if (first < 0)
+			first = io->mc_data[3];
+		polls++;
+	} while (polls < 100 && !(read_le_uint16((uint8_t *)&io->dev_data) == 0x5a55 && io->mc_data[3] == 0x5a));
+	snprintf(out + len, outsize - len, "; 12 -> first %02X, after %d check(s) [%04X %02X %02X %02X %02X]",
+		first, polls, read_le_uint16((uint8_t *)&io->dev_data), io->mc_data[0], io->mc_data[1], io->mc_data[2], io->mc_data[3]);
+}
+
+/* re-detect the card the way 'to Card' does before writing */
+static void stg_redetect(void)
+{
+	int a, b, c, d;
+	mcio_init();
+	mcio_mcGetRawInfo(&a, &b, &c, &d);
+}
+
+/* a fresh handshake, then ask for the card's specs */
+static void stg_handshake_specs(void)
+{
+	uint16_t ps, bs;
+	int32_t cs;
+	uint8_t fl;
+	stg_handshake();
+	Card_GetSpecs(&ps, &bs, &cs, &fl);
 }
 
 static int stg_erase(int blk)
 {
-	int r = Card_EraseBlock(blk, NULL, NULL);
-	if (r != sceMcResSucceed) {
-		/* the card may want a fresh handshake: do it and try again */
-		stg_handshake();
+	int r = Card_EraseBlock(blk, NULL, NULL), r1 = r, r2 = 0, r3 = 0;
+	if (r != sceMcResSucceed) {	/* 1. plain retry */
 		r = Card_EraseBlock(blk, NULL, NULL);
+		if (r == sceMcResSucceed && !mcio_copy_note[0])
+			snprintf(mcio_copy_note, sizeof(mcio_copy_note), "erasing block %d needed a second try (first: %d)", blk, r1);
+	}
+	if (r != sceMcResSucceed) {	/* 2. fresh handshake + specs */
+		stg_handshake_specs();
+		r = r2 = Card_EraseBlock(blk, NULL, NULL);
+		if (r == sceMcResSucceed && !mcio_copy_note[0])
+			snprintf(mcio_copy_note, sizeof(mcio_copy_note), "erasing block %d needed a fresh handshake (first: %d)", blk, r1);
+	}
+	if (r != sceMcResSucceed) {	/* 3. full re-detection, as 'to Card' does */
+		stg_redetect();
+		r = r3 = Card_EraseBlock(blk, NULL, NULL);
+		if (r == sceMcResSucceed && !mcio_copy_note[0])
+			snprintf(mcio_copy_note, sizeof(mcio_copy_note), "erasing block %d needed the card re-detected (first: %d, after handshake: %d)", blk, r1, r2);
 	}
 	if (r != sceMcResSucceed) {
 		char replies[200];
 		stg_probe_erase(blk, replies, sizeof(replies));
-		snprintf(mcio_copy_problem, sizeof(mcio_copy_problem), "block %d: erasing it failed (code %d); %s", blk, r, replies);
+		snprintf(mcio_copy_problem, sizeof(mcio_copy_problem), "block %d: erasing it failed (codes %d, %d, %d after handshake, %d after re-detect); %s", blk, r1, r, r2, r3, replies);
 	}
 	return r == sceMcResSucceed;
 }
@@ -5062,6 +5105,7 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 	st->error = 0;
 	mcio_stage = st;
 	mcio_copy_problem[0] = 0;
+	mcio_copy_note[0] = 0;
 
 	/* 1. do the whole copy against memory */
 	mcio_stage_active = 1;
@@ -5079,7 +5123,7 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 	/* 2. write each changed block to the real card once, and read it back.
 	 * Start with a fresh handshake, as a format does before it erases. */
 	if (r >= 0) {
-		stg_handshake();
+		stg_redetect();
 		uint8_t erase_byte = (fl & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
 		std::vector<int> todo;
 		for (int b = 0; b < st->blocks; b++)

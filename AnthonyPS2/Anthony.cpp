@@ -937,6 +937,17 @@ BOOL AddSavesToCard()
 			AppendNames(msg, sizeof(msg) / sizeof(msg[0]), res, r, MCIO_COPY_FAILED);
 		}
 	}
+	{
+		//書き込み中に必要だった回復処理(トラブルシューティング用)
+		char note[256] = { 0 };
+		if (r >= 0 && mcio_mcLastCopyNote(note, sizeof(note)))
+		{
+			CA2T tnote(note);
+			_tcscat_s(msg, sizeof(msg) / sizeof(msg[0]), _T("\n\n(For troubleshooting: "));
+			_tcscat_s(msg, sizeof(msg) / sizeof(msg[0]), tnote);
+			_tcscat_s(msg, sizeof(msg) / sizeof(msg[0]), _T(")"));
+		}
+	}
 	free(res);
 	SetProgressBarPos(0);
 	MessageBox(m_hWnd, msg, szTitle, MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
