@@ -31,6 +31,204 @@
 #define CF_BAD_BLOCK			0x08
 #define CF_ERASE_ZEROES			0x10
 
+#include <vector>
+#include <algorithm>
+
+/* ===================================================================
+ * Staging: run card operations against a copy of the card held in
+ * memory, then write each changed block to the real card once.
+ *
+ * Sony's file system code flushes everything after every small step,
+ * and protects each flush by copying the block to a backup block first.
+ * Copying many saves that way rewrites the same few blocks thousands of
+ * times. Running it against memory instead, and writing only the final
+ * result, is far faster and wears the card far less. Blocks are read
+ * from the real card only when Sony's code first looks at them.
+ * =================================================================== */
+struct McStage {
+	int pagesize, ppb, pages, flags, stride, spare, blocks;
+	std::vector< std::vector<uint8_t> > cur, orig;	/* per block: pages * (data + spare) */
+	std::vector<uint8_t> loaded, known, dirty;
+	int error;
+};
+static McStage *mcio_stage = NULL;
+static int mcio_stage_active = 0;
+static uint8_t stg_frame[1024];	/* the emulated adapter's reply */
+static uint8_t stg_wbuf[2048];
+static int stg_mode = 0, stg_page = 0, stg_cursor = 0;
+static uint8_t stg_io[1024];	/* own buffer for real reads, so a staged command in flight is not disturbed */
+
+static uint8_t stg_edc(const uint8_t *b, int n)
+{
+	uint8_t c = 0;
+	for (int i = 0; i < n; i++)
+		c ^= b[i];
+	return c;
+}
+
+/* read one page (and its spare area) straight from the real card */
+static int stg_real_read_page(int page, uint8_t *data, uint8_t *spare)
+{
+	McStage *st = mcio_stage;
+	struct usbio_data *io = (struct usbio_data *)stg_io;
+	int chunks = st->pagesize >> 7;
+
+	for (int tries = 0; tries < 5; tries++) {
+		int ok = 1;
+		memset(io->mc_data, 0, 9);
+		io->mc_data[0] = 0x81;
+		io->mc_data[1] = 0x23;
+		append_le_uint32(&io->mc_data[2], page);
+		io->mc_data[6] = stg_edc(&io->mc_data[2], 4);
+		io->mc_data_len = 9;
+		append_le_uint16((uint8_t *)&io->dev_data, 0x42aa);
+		usbd_bulk_write(stg_io, io->mc_data_len + USBIO_DATA_HDRLEN);
+		usbd_bulk_read(stg_io, sizeof(stg_io));
+		if (read_le_uint16((uint8_t *)&io->dev_data) != 0x5a55 || io->mc_data[8] != 0x5a)
+			continue;
+
+		for (int i = 0; ok && i < chunks + ((st->flags & CF_USE_ECC) ? 1 : 0); i++) {
+			int n = (i < chunks) ? 128 : st->spare;
+			memset(io->mc_data, 0, n + 6);
+			io->mc_data[0] = 0x81;
+			io->mc_data[1] = 0x43;
+			io->mc_data[2] = (uint8_t)n;
+			io->mc_data_len = (uint8_t)(n + 6);
+			append_le_uint16((uint8_t *)&io->dev_data, 0x42aa);
+			usbd_bulk_write(stg_io, io->mc_data_len + USBIO_DATA_HDRLEN);
+			usbd_bulk_read(stg_io, sizeof(stg_io));
+			if (read_le_uint16((uint8_t *)&io->dev_data) != 0x5a55 || io->mc_data[n + 5] != 0x5a
+				|| stg_edc(&io->mc_data[4], n) != io->mc_data[n + 4])
+				ok = 0;
+			else if (i < chunks)
+				memcpy(data + i * 128, &io->mc_data[4], 128);
+			else
+				memcpy(spare, &io->mc_data[4], n);
+		}
+
+		memset(io->mc_data, 0, 4);
+		io->mc_data[0] = 0x81;
+		io->mc_data[1] = 0x81;
+		io->mc_data_len = 4;
+		append_le_uint16((uint8_t *)&io->dev_data, 0x42aa);
+		usbd_bulk_write(stg_io, io->mc_data_len + USBIO_DATA_HDRLEN);
+		usbd_bulk_read(stg_io, sizeof(stg_io));
+		if (read_le_uint16((uint8_t *)&io->dev_data) != 0x5a55 || io->mc_data[3] != 0x5a)
+			ok = 0;
+		if (ok)
+			return 0;
+	}
+	return -1;
+}
+
+/* bring a block of the real card into memory the first time it is needed */
+static void stg_load(int blk)
+{
+	McStage *st = mcio_stage;
+	if (blk < 0 || blk >= st->blocks || st->loaded[blk])
+		return;
+	st->cur[blk].assign((size_t)st->ppb * st->stride, (st->flags & CF_ERASE_ZEROES) ? 0x00 : 0xFF);
+	for (int p = 0; p < st->ppb; p++) {
+		uint8_t *pg = &st->cur[blk][(size_t)p * st->stride];
+		if (stg_real_read_page(blk * st->ppb + p, pg, pg + st->pagesize) != 0)
+			st->error = 1;	/* can't trust this copy; nothing will be written */
+	}
+	st->orig[blk] = st->cur[blk];
+	st->loaded[blk] = 1;
+	st->known[blk] = 1;
+}
+
+/* the emulated adapter: same protocol as the real one */
+static void stg_handle(uint8_t *buf, int bsize)
+{
+	McStage *st = mcio_stage;
+	struct usbio_data *in = (struct usbio_data *)buf;
+	uint8_t *d = in->mc_data;
+	struct usbio_data *out = (struct usbio_data *)stg_frame;
+	uint8_t cmd = d[1];
+	int blk;
+
+	memset(stg_frame, 0x5a, sizeof(stg_frame));
+	memcpy(out->mc_data, d, 3);
+	switch (cmd) {
+	case 0x21:	/* erase address */
+	case 0x22:	/* write address */
+	case 0x23:	/* read address */
+		stg_page = (int)read_le_uint32(&d[2]);
+		stg_mode = (cmd == 0x22) ? 1 : (cmd == 0x23) ? 2 : 0;
+		stg_cursor = 0;
+		break;
+	case 0x82:	/* erase the block */
+		blk = stg_page / st->ppb;
+		if (blk >= 0 && blk < st->blocks) {
+			st->cur[blk].assign((size_t)st->ppb * st->stride, (st->flags & CF_ERASE_ZEROES) ? 0x00 : 0xFF);
+			st->loaded[blk] = 1;
+			st->dirty[blk] = 1;
+		}
+		break;
+	case 0x42:	/* data to write */
+		if (stg_cursor + d[2] <= (int)sizeof(stg_wbuf)) {
+			memcpy(stg_wbuf + stg_cursor, d + 3, d[2]);
+			stg_cursor += d[2];
+		}
+		break;
+	case 0x43: {	/* data to read */
+		int n = d[2];
+		blk = stg_page / st->ppb;
+		if (blk >= 0 && blk < st->blocks && stg_cursor + n <= st->stride) {
+			stg_load(blk);
+			memcpy(&out->mc_data[4], &st->cur[blk][(size_t)(stg_page % st->ppb) * st->stride + stg_cursor], n);
+		}
+		out->mc_data[4 + n] = stg_edc(&out->mc_data[4], n);
+		stg_cursor += n;
+		break; }
+	case 0x81:	/* end of a read or write */
+		blk = stg_page / st->ppb;
+		if (stg_mode == 1 && blk >= 0 && blk < st->blocks) {
+			stg_load(blk);
+			uint8_t *pg = &st->cur[blk][(size_t)(stg_page % st->ppb) * st->stride];
+			for (int i = 0; i < stg_cursor && i < st->stride; i++)
+				pg[i] &= stg_wbuf[i];	/* flash: writing can only clear bits */
+			st->dirty[blk] = 1;
+		}
+		stg_mode = 0;
+		break;
+	case 0x26:	/* card specs */
+		out->mc_data[2] = (uint8_t)st->flags;
+		append_le_uint16(&out->mc_data[3], (uint16_t)st->pagesize);
+		append_le_uint16(&out->mc_data[5], (uint16_t)st->ppb);
+		append_le_uint32(&out->mc_data[7], (uint32_t)st->pages);
+		out->mc_data[11] = stg_edc(&out->mc_data[3], 8);
+		out->mc_data[12] = 0x5a;
+		break;
+	default:	/* handshake and status commands: plain acknowledgement */
+		break;
+	}
+	(void)bsize;
+}
+
+static int mcio_bulk_write(uint8_t *buf, int bsize)
+{
+	if (!mcio_stage_active)
+		return usbd_bulk_write(buf, bsize);
+	stg_handle(buf, bsize);
+	return bsize;
+}
+
+static int mcio_bulk_read(uint8_t *buf, int bsize)
+{
+	if (!mcio_stage_active)
+		return usbd_bulk_read(buf, bsize);
+	append_le_uint16(stg_frame, 0x5a55);
+	memcpy(buf, stg_frame, bsize < (int)sizeof(stg_frame) ? bsize : (int)sizeof(stg_frame));
+	return bsize;
+}
+
+/* everything below talks to the card through the functions above */
+#define usbd_bulk_write mcio_bulk_write
+#define usbd_bulk_read mcio_bulk_read
+
+
 #define MCIO_CLUSTERSIZE		1024
 #define MCIO_CLUSTERFATENTRIES		256
 
@@ -3278,7 +3476,12 @@ static int Card_FileOpen(char *filename, int flags)
 
 	memset((void *)fse2, 0, sizeof(struct MCFsEntry));
 
-	strncpy_s((char *)fse2->name, sizeof((char *)fse2->name), p, 32);
+	{	/* names can be up to 32 characters; the old code measured a pointer (8 bytes) and cut them short */
+		size_t namelen = strlen(p);
+		if (namelen > sizeof(fse2->name))
+			namelen = sizeof(fse2->name);
+		memcpy(fse2->name, p, namelen);	/* fse2 was zeroed above */
+	}
 
 	uint64_t modified = read_le_uint64((uint8_t *)&mcio_dircache[2].modified);
 	append_le_uint64((uint8_t *)&fse2->created, modified);
@@ -4173,6 +4376,611 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 	return 0;
 }
 
+/* ===================================================================
+ * Copying saves from a .ps2 card image onto a real card, one save at a
+ * time, through the card's own file system (like a PS2 does). Damaged
+ * blocks a format recorded are never used, and saves already on the
+ * card are kept.
+ * =================================================================== */
+
+/* set a card file's or folder's mode, attributes and timestamps
+ * (Sony's driver has McSetFileInfo for this; the port didn't include it) */
+static int Card_SetEntryInfo(char *path, struct MCFsEntry *src)
+{
+	struct MCCacheDir cd;
+	struct MCFsEntry *fse = NULL;
+	int r;
+
+	cd.maxent = -1;
+	r = Card_CacheDirEntry(path, &cd, &fse, 1);
+	if (r < 0)
+		return r;
+	if (r != 0 || fse == NULL)
+		return sceMcResNoEntry;
+
+	r = Card_ReadDirEntry(cd.cluster, cd.fsindex, &fse);
+	if (r != sceMcResSucceed)
+		return r;
+
+	const uint16_t keep = sceMcFileAttrExists | sceMcFileAttrFile | sceMcFileAttrSubdir;
+	uint16_t cur = read_le_uint16((uint8_t *)&fse->mode);
+	uint16_t want = read_le_uint16((uint8_t *)&src->mode);
+	append_le_uint16((uint8_t *)&fse->mode, (cur & keep) | (want & ~keep));
+	memcpy(&fse->created, &src->created, sizeof(fse->created));
+	memcpy(&fse->modified, &src->modified, sizeof(fse->modified));
+	memcpy(&fse->attr, &src->attr, sizeof(fse->attr));
+
+	struct MCCacheEntry *mce = (struct MCCacheEntry *)*pmcio_mccache;	/* the cluster just read */
+	mce->wr_flag = -1;
+	return Card_FlushMCCache();
+}
+
+/* --- reading a card image held in memory (pages + 16-byte spare areas) --- */
+struct McImage {
+	const uint8_t *img;
+	uint64_t len;
+	uint32_t pagesize, ppc, stride, clusters, alloc_offset, rootdir;
+	uint32_t ifc[32];
+};
+
+static int img_open(struct McImage *im, const uint8_t *img, uint64_t len)
+{
+	if (len < 1024 || memcmp(img, SUPERBLOCK_MAGIC, 28) != 0)
+		return -1;
+	im->img = img;
+	im->len = len;
+	im->pagesize = read_le_uint16(img + 0x28);
+	im->ppc = read_le_uint16(img + 0x2a);
+	im->clusters = read_le_uint32(img + 0x30);
+	im->alloc_offset = read_le_uint32(img + 0x34);
+	im->rootdir = read_le_uint32(img + 0x3c);
+	for (int i = 0; i < 32; i++)
+		im->ifc[i] = read_le_uint32(img + 0x50 + i * 4);
+	if (im->pagesize == 0 || im->pagesize > 1024 || im->ppc == 0 || im->pagesize * im->ppc != MCIO_CLUSTERSIZE)
+		return -1;
+	im->stride = im->pagesize + (im->pagesize >> 5);
+	if ((uint64_t)im->clusters * im->ppc * im->stride > len)
+		return -1;	/* the file is shorter than the card it describes */
+	return 0;
+}
+
+static int img_read_cluster(struct McImage *im, uint32_t cluster, uint8_t *out)
+{
+	if (cluster >= im->clusters)
+		return -1;
+	for (uint32_t k = 0; k < im->ppc; k++) {
+		uint64_t pos = ((uint64_t)cluster * im->ppc + k) * im->stride;
+		memcpy(out + k * im->pagesize, im->img + pos, im->pagesize);
+	}
+	return 0;
+}
+
+static int img_fat(struct McImage *im, uint32_t rel, uint32_t *entry)
+{
+	static uint8_t buf[MCIO_CLUSTERSIZE];
+	uint32_t per = MCIO_CLUSTERSIZE / 4;
+	uint32_t fat_index = rel / per, ind = fat_index / per;
+	if (ind >= 32 || img_read_cluster(im, im->ifc[ind], buf))
+		return -1;
+	uint32_t fatc = read_le_uint32(buf + (fat_index % per) * 4);
+	if (img_read_cluster(im, fatc, buf))
+		return -1;
+	*entry = read_le_uint32(buf + (rel % per) * 4);
+	return 0;
+}
+
+/* read nbytes from a chain of clusters starting at rel (relative to alloc_offset) */
+static int img_read_chain(struct McImage *im, uint32_t rel, uint32_t nbytes, uint8_t *out)
+{
+	static uint8_t buf[MCIO_CLUSTERSIZE];
+	uint32_t done = 0, steps = 0;
+	while (done < nbytes) {
+		if (steps++ > im->clusters || img_read_cluster(im, rel + im->alloc_offset, buf))
+			return -1;
+		uint32_t n = nbytes - done < MCIO_CLUSTERSIZE ? nbytes - done : MCIO_CLUSTERSIZE;
+		memcpy(out + done, buf, n);
+		done += n;
+		if (done >= nbytes)
+			break;
+		uint32_t e;
+		if (img_fat(im, rel, &e) || (e & 0x80000000) == 0 || e == 0xffffffff)
+			return -1;	/* chain ends early or is broken */
+		rel = e & 0x7fffffff;
+	}
+	return 0;
+}
+
+/* read the entries of a folder: its first cluster and number of entries */
+static struct MCFsEntry *img_read_dir(struct McImage *im, uint32_t rel, uint32_t count)
+{
+	if (count == 0 || count > 65536)
+		return NULL;
+	struct MCFsEntry *e = (struct MCFsEntry *)malloc((size_t)count * sizeof(struct MCFsEntry));
+	if (e && img_read_chain(im, rel, count * sizeof(struct MCFsEntry), (uint8_t *)e)) {
+		free(e);
+		e = NULL;
+	}
+	return e;
+}
+
+/* list the saves in an image (for the save list and the copy) */
+int mcio_imgListSaves(const uint8_t *img, uint64_t len, char names[][33], int maxnames)
+{
+	struct McImage im;
+	struct MCFsEntry first;
+	if (img_open(&im, img, len) || img_read_chain(&im, im.rootdir, sizeof(first), (uint8_t *)&first))
+		return MCIO_COPY_BAD_IMAGE;
+	uint32_t count = read_le_uint32((uint8_t *)&first.length);
+	struct MCFsEntry *root = img_read_dir(&im, im.rootdir, count);
+	if (!root)
+		return MCIO_COPY_BAD_IMAGE;
+	int n = 0;
+	for (uint32_t i = 2; i < count; i++) {
+		uint16_t mode = read_le_uint16((uint8_t *)&root[i].mode);
+		if ((mode & sceMcFileAttrExists) && (mode & sceMcFileAttrSubdir)) {
+			if (n < maxnames) {
+				memcpy(names[n], root[i].name, 32);
+				names[n][32] = 0;
+			}
+			n++;
+		}
+	}
+	free(root);
+	return n;
+}
+
+/* remove a partly copied save */
+static void mcio_removeSave(const char *save, struct MCFsEntry *ents, uint32_t count)
+{
+	char path[80];
+	for (uint32_t i = 2; i < count; i++) {
+		snprintf(path, sizeof(path), "/%s/%.32s", save, ents[i].name);
+		mcio_mcRemove(path);
+	}
+	snprintf(path, sizeof(path), "/%s", save);
+	mcio_mcRmDir(path);
+}
+
+/* copy one save folder; returns a MCIO_COPY_* status */
+static int mcio_copyOneSave(struct McImage *im, struct MCFsEntry *dirent, int *errcode)
+{
+	char save[33], path[80];
+	memcpy(save, dirent->name, 32);
+	save[32] = 0;
+	*errcode = 0;
+
+	uint32_t count = read_le_uint32((uint8_t *)&dirent->length);
+	struct MCFsEntry *ents = img_read_dir(im, read_le_uint32((uint8_t *)&dirent->cluster), count);
+	if (!ents)
+		return MCIO_COPY_FAILED_SOURCE;
+
+	/* space it needs: its files, its own folder, and room in the root folder */
+	uint32_t need = (count + 1) / 2 + 1;
+	for (uint32_t i = 2; i < count; i++) {
+		uint16_t mode = read_le_uint16((uint8_t *)&ents[i].mode);
+		if (!(mode & sceMcFileAttrExists))
+			continue;
+		if (mode & sceMcFileAttrSubdir) {	/* PS2 saves never have folders inside */
+			free(ents);
+			return MCIO_COPY_UNSUPPORTED;
+		}
+		need += (read_le_uint32((uint8_t *)&ents[i].length) + MCIO_CLUSTERSIZE - 1) / MCIO_CLUSTERSIZE;
+	}
+	int cardfree = 0;
+	if (mcio_mcGetAvailableSpace(&cardfree) != 0 || (uint64_t)need * MCIO_CLUSTERSIZE > (uint64_t)cardfree) {
+		free(ents);
+		return MCIO_COPY_NO_ROOM;
+	}
+
+	snprintf(path, sizeof(path), "/%s", save);
+	int r = mcio_mcMkDir(path);
+	if (r < 0) {
+		free(ents);
+		*errcode = r;
+		return MCIO_COPY_FAILED;
+	}
+
+	uint8_t *data = NULL, *check = NULL;
+	for (uint32_t i = 2; i < count && r >= 0; i++) {
+		uint16_t mode = read_le_uint16((uint8_t *)&ents[i].mode);
+		if (!(mode & sceMcFileAttrExists))
+			continue;
+		uint32_t flen = read_le_uint32((uint8_t *)&ents[i].length);
+		data = (uint8_t *)realloc(data, flen + 1);
+		check = (uint8_t *)realloc(check, flen + 1);
+		if (!data || !check) {
+			r = -1000;
+			break;
+		}
+		if (flen && img_read_chain(im, read_le_uint32((uint8_t *)&ents[i].cluster), flen, data)) {
+			free(data);
+			free(check);
+			mcio_removeSave(save, ents, count);
+			free(ents);
+			return MCIO_COPY_FAILED_SOURCE;
+		}
+		snprintf(path, sizeof(path), "/%s/%.32s", save, ents[i].name);
+
+		int fd = mcio_mcOpen(path, sceMcFileCreateFile | sceMcFileAttrWriteable);
+		if (fd < 0) {
+			r = fd;
+			break;
+		}
+		int w = flen ? mcio_mcWrite(fd, data, (int)flen) : 0;
+		int c = mcio_mcClose(fd);
+		if (w != (int)flen || c != 0) {
+			r = (w < 0) ? w : (c != 0 ? c : -1001);
+			break;
+		}
+		r = Card_SetEntryInfo(path, &ents[i]);
+		if (r != 0)
+			break;
+
+		/* read it back and compare */
+		fd = mcio_mcOpen(path, sceMcFileAttrReadable);
+		if (fd < 0) {
+			r = fd;
+			break;
+		}
+		int rd = flen ? mcio_mcRead(fd, check, (int)flen) : 0;
+		mcio_mcClose(fd);
+		if (rd != (int)flen || memcmp(data, check, flen) != 0) {
+			r = -1002;	/* what was written didn't read back the same */
+			break;
+		}
+	}
+	free(data);
+	free(check);
+
+	if (r >= 0) {
+		snprintf(path, sizeof(path), "/%s", save);
+		r = Card_SetEntryInfo(path, dirent);	/* last, so writing files doesn't change it again */
+	}
+	if (r < 0) {
+		*errcode = r;
+		mcio_removeSave(save, ents, count);
+		free(ents);
+		return MCIO_COPY_FAILED;
+	}
+	free(ents);
+	return MCIO_COPY_DONE;
+}
+
+/*
+ * mcio_mcCopySavesFromImage: copy every save in a .ps2 image onto the card.
+ * The card must already be detected and formatted. Saves already on the card
+ * (same folder name) are left alone. results[i] gets each save's outcome.
+ * Returns the number of saves in the image, or a negative error.
+ */
+int mcio_mcCopySavesFromImage(const uint8_t *img, uint64_t len,
+	void (*progress)(int done, int total, const char *name),
+	struct mcio_copy_result *results, int maxresults)
+{
+	struct McImage im;
+	struct MCFsEntry first;
+	int ps, bs, cs, fl;
+
+	if (img_open(&im, img, len) || img_read_chain(&im, im.rootdir, sizeof(first), (uint8_t *)&first))
+		return MCIO_COPY_BAD_IMAGE;
+	/* Sony's detection stores "not formatted" as -2 and a later check only asks
+	 * for non-zero, so check for "formatted" (1) explicitly */
+	if (mcio_mcGetInfo(&ps, &bs, &cs, &fl) != 0
+		|| (int32_t)read_le_uint32((uint8_t *)&mcio_devinfo.cardform) <= 0)
+		return MCIO_COPY_NOT_FORMATTED;
+
+	uint32_t count = read_le_uint32((uint8_t *)&first.length);
+	struct MCFsEntry *root = img_read_dir(&im, im.rootdir, count);
+	if (!root)
+		return MCIO_COPY_BAD_IMAGE;
+
+	/* saves already on the card */
+	char (*oncard)[33] = (char (*)[33])calloc(4096, 33);
+	int noncard = 0;
+	int dfd = mcio_mcDopen((char *)"/");
+	if (dfd >= 0) {
+		struct io_dirent de;
+		while (noncard < 4096 && mcio_mcDread(dfd, &de) > 0) {
+			memcpy(oncard[noncard], de.name, 32);
+			oncard[noncard][32] = 0;
+			noncard++;
+		}
+		mcio_mcClose(dfd);
+	}
+
+	int total = 0;
+	for (uint32_t i = 2; i < count; i++) {
+		uint16_t mode = read_le_uint16((uint8_t *)&root[i].mode);
+		if ((mode & sceMcFileAttrExists) && (mode & sceMcFileAttrSubdir))
+			total++;
+	}
+
+	int n = 0;
+	for (uint32_t i = 2; i < count; i++) {
+		uint16_t mode = read_le_uint16((uint8_t *)&root[i].mode);
+		if (!(mode & sceMcFileAttrExists) || !(mode & sceMcFileAttrSubdir))
+			continue;
+		char name[33];
+		memcpy(name, root[i].name, 32);
+		name[32] = 0;
+		if (progress)
+			progress(n, total, name);
+
+		int status, err = 0, exists = 0;
+		for (int k = 0; k < noncard && !exists; k++)
+			exists = (strcmp(oncard[k], name) == 0);
+		if (exists)
+			status = MCIO_COPY_ALREADY_THERE;
+		else
+			status = mcio_copyOneSave(&im, &root[i], &err);
+
+		if (n < maxresults) {
+			memcpy(results[n].name, name, 33);
+			results[n].status = status;
+			results[n].error = err;
+		}
+		n++;
+	}
+	if (progress)
+		progress(total, total, "");
+	free(oncard);
+	free(root);
+	return n;
+}
+
+/* write a block's pages (skipping blank ones) to the real card */
+static int stg_write_pages(int blk, uint8_t *content)
+{
+	McStage *st = mcio_stage;
+	uint8_t erase_byte = (st->flags & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
+	for (int p = 0; p < st->ppb; p++) {
+		uint8_t *pg = content + (size_t)p * st->stride;
+		int blank = 1;
+		for (int i = 0; i < st->stride && blank; i++)
+			blank = (pg[i] == erase_byte);
+		if (!blank && Card_WritePageData(blk * st->ppb + p, pg, pg + st->pagesize) != sceMcResSucceed)
+			return -1;
+	}
+	return 0;
+}
+
+/* read a block back from the real card and compare it */
+static int stg_verify_pages(int blk, uint8_t *content, uint8_t *rpage, uint8_t *rspare)
+{
+	McStage *st = mcio_stage;
+	for (int p = 0; p < st->ppb; p++) {
+		uint8_t *pg = content + (size_t)p * st->stride;
+		if (stg_real_read_page(blk * st->ppb + p, rpage, rspare) != 0 || memcmp(rpage, pg, st->pagesize) != 0
+			|| ((st->flags & CF_USE_ECC) && memcmp(rspare, pg + st->pagesize, st->spare) != 0))
+			return -1;
+	}
+	return 0;
+}
+
+/* --- reading the staged card's file system, to order the final writes --- */
+static int stg_cluster(int cluster, uint8_t *out)
+{
+	McStage *st = mcio_stage;
+	int ppc = MCIO_CLUSTERSIZE / st->pagesize;
+	for (int k = 0; k < ppc; k++) {
+		int page = cluster * ppc + k, blk = page / st->ppb;
+		if (blk < 0 || blk >= st->blocks || !st->loaded[blk])
+			return -1;
+		memcpy(out + k * st->pagesize, &st->cur[blk][(size_t)(page % st->ppb) * st->stride], st->pagesize);
+	}
+	return 0;
+}
+
+/*
+ * Order the blocks to write so that stopping part-way (a pulled cable, a
+ * failing block) leaves the card consistent: brand-new data first (nothing
+ * points to it yet), then other changed blocks, then the file table, and the
+ * root folder last, since that is what makes the new saves appear.
+ */
+static void stg_order_for_safety(std::vector<int> &todo, int b2)
+{
+	McStage *st = mcio_stage;
+	int ppc = MCIO_CLUSTERSIZE / st->pagesize;
+	int cpb = st->ppb / ppc;
+	std::vector<int> rank(st->blocks, 1);
+	static uint8_t sb[MCIO_CLUSTERSIZE], c1[MCIO_CLUSTERSIZE], c2[MCIO_CLUSTERSIZE];
+
+
+	if (stg_cluster(0, sb) == 0 && memcmp(sb, SUPERBLOCK_MAGIC, 28) == 0) {
+		uint32_t alloc_offset = read_le_uint32(sb + 0x34);
+		uint32_t root = read_le_uint32(sb + 0x3c);
+		uint32_t clusters = read_le_uint32(sb + 0x30);
+		/* the file table: indirect clusters and the FAT clusters they list */
+		for (int i = 0; i < 32; i++) {
+			uint32_t ifc = read_le_uint32(sb + 0x50 + i * 4);
+			if (ifc == 0 || ifc >= clusters)
+				break;
+			rank[ifc / cpb] = 2;
+			if (stg_cluster((int)ifc, c1) == 0) {
+				for (int j = 0; j < MCIO_CLUSTERSIZE / 4; j++) {
+					uint32_t fc = read_le_uint32(c1 + j * 4);
+					if (fc > 0 && fc < clusters)
+						rank[fc / cpb] = 2;
+				}
+			}
+		}
+		/* the root folder: follow its chain in the file table. Its first block
+		 * (which holds the number of entries) goes very last. */
+		uint32_t rel = root, steps = 0;
+		int first_root_block = -1;
+		while (steps++ < 4096) {
+			uint32_t abs = rel + alloc_offset;
+			if (abs >= clusters)
+				break;
+			if (rank[abs / cpb] < 3)
+				rank[abs / cpb] = 3;
+			if (steps == 1)
+				first_root_block = (int)(abs / cpb);
+			uint32_t fat_index = rel / 256, entry;
+			uint32_t ifc = read_le_uint32(sb + 0x50 + (fat_index / 256) * 4);
+			if (stg_cluster((int)ifc, c1) != 0 || stg_cluster((int)read_le_uint32(c1 + (fat_index % 256) * 4), c2) != 0)
+				break;
+			entry = read_le_uint32(c2 + (rel % 256) * 4);
+			if ((entry & 0x80000000) == 0 || entry == 0xffffffff)
+				break;
+			rel = entry & 0x7fffffff;
+		}
+		if (first_root_block >= 0)
+			rank[first_root_block] = 5;	/* holds the entry count: the very last block of the copy */
+	}
+	if (rank[0] < 4)
+		rank[0] = 4;	/* the superblock's block, if it changed, near the end too */
+	if (b2 >= 0 && b2 < st->blocks)
+		rank[b2] = 6;	/* clearing the backup marker block: the very end */
+
+	/* a block that was empty before holds only new data that nothing on the old card
+	 * points to, so it always goes first, whatever it holds (new saves, new folder space) */
+	uint8_t erase_byte = (st->flags & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
+	for (size_t k = 0; k < todo.size(); k++) {
+		int b = todo[k], blank = 1;
+		if (st->known[b])
+			for (size_t i = 0; i < st->orig[b].size() && blank; i++)
+				blank = (st->orig[b][i] == erase_byte);
+		if (blank)
+			rank[b] = 0;	/* was empty before: holds only new data nothing points to yet */
+	}
+
+	std::stable_sort(todo.begin(), todo.end(), [&rank](int a, int b) { return rank[a] < rank[b]; });
+}
+
+static void (*mcio_copy_progress)(int stage, int done, int total, const char *name) = NULL;
+static void mcio_copy_progress_stage1(int done, int total, const char *name)
+{
+	if (mcio_copy_progress)
+		mcio_copy_progress(1, done, total, name);
+}
+
+/*
+ * mcio_mcCopySavesToCard: copy the saves of a .ps2 image onto the card in the
+ * adapter. The copy runs against a copy of the card in memory (Sony's file
+ * system code, so damaged blocks and the PS2's space limits are respected);
+ * then each changed block is written to the real card once and read back.
+ * If anything fails before that last step, the card is left untouched.
+ *   progress(stage, done, total, name): stage 1 = copying saves,
+ *                                       stage 2 = writing blocks to the card.
+ * Returns the number of saves in the image, or a negative error.
+ * *writeError is set to the block number if writing to the card failed.
+ */
+int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
+	void (*progress)(int stage, int done, int total, const char *name),
+	struct mcio_copy_result *results, int maxresults, int *failedBlock)
+{
+	int ps, bs, cs, fl, r, n;
+	*failedBlock = -1;
+
+	/* the real card: handshake and its geometry */
+	if (mcio_mcGetRawInfo(&ps, &bs, &cs, &fl) != 0 || ps <= 0 || ps > 1024 || bs <= 0 || bs > 32)
+		return sceMcResFailDetect;
+
+	McStage *st = new McStage();
+	st->pagesize = ps;
+	st->ppb = bs;
+	st->pages = cs / ps;
+	st->flags = fl;
+	st->spare = ps >> 5;
+	st->stride = ps + st->spare;
+	st->blocks = st->pages / bs;
+	st->cur.resize(st->blocks);
+	st->orig.resize(st->blocks);
+	st->loaded.assign(st->blocks, 0);
+	st->known.assign(st->blocks, 0);
+	st->dirty.assign(st->blocks, 0);
+	st->error = 0;
+	mcio_stage = st;
+
+	/* 1. do the whole copy against memory */
+	mcio_stage_active = 1;
+	memset((void *)&mcio_devinfo, 0, sizeof(mcio_devinfo));
+	Card_InvFileHandles();
+	mcio_init();
+	mcio_copy_progress = progress;
+	n = mcio_mcCopySavesFromImage(img, len, progress ? mcio_copy_progress_stage1 : NULL, results, maxresults);
+	mcio_stage_active = 0;
+
+	r = n;
+	if (n >= 0 && st->error)
+		r = MCIO_COPY_READ_ERROR;	/* part of the card couldn't be read reliably */
+
+	/* 2. write each changed block to the real card once, and read it back */
+	if (r >= 0) {
+		uint8_t erase_byte = (fl & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
+		std::vector<int> todo;
+		for (int b = 0; b < st->blocks; b++)
+			if (st->dirty[b] && !(st->known[b] && st->cur[b] == st->orig[b]))
+				todo.push_back(b);
+		/* the card's backup blocks (Sony's driver used them as scratch space in memory) */
+		int b1 = -1, b2 = -1;
+		{
+			static uint8_t sbc[MCIO_CLUSTERSIZE];
+			if (stg_cluster(0, sbc) == 0 && memcmp(sbc, SUPERBLOCK_MAGIC, 28) == 0) {
+				b1 = (int)read_le_uint32(sbc + 0x40);
+				b2 = (int)read_le_uint32(sbc + 0x44);
+			}
+			if (b1 < 0 || b1 >= st->blocks || b2 < 0 || b2 >= st->blocks || b1 == b2)
+				b1 = b2 = -1;
+		}
+		/* backup block 1 only holds scratch data: never write it from memory */
+		for (size_t k = 0; k < todo.size(); k++)
+			if (todo[k] == b1) {
+				todo.erase(todo.begin() + k);
+				break;
+			}
+		stg_order_for_safety(todo, b2);
+		static uint8_t rpage[1024], rspare[32];
+		for (size_t k = 0; k < todo.size() && r >= 0; k++) {
+			int b = todo[k], good = 0;
+			if (progress)
+				progress(2, (int)k, (int)todo.size(), "");
+			/* a block that held data before is replaced the way Sony's driver does it:
+			 * new contents first go to backup block 1 with a marker in backup block 2,
+			 * so if writing stops part-way the PS2 (or AnthonyPS2) finishes the job
+			 * from the backup the next time it reads the card */
+			int held_data = 0;
+			if (st->known[b] && b != b2)
+				for (size_t i = 0; i < st->orig[b].size() && !held_data; i++)
+					held_data = (st->orig[b][i] != erase_byte);
+			int backup_ok = !(held_data && b1 >= 0);
+			for (int attempt = 0; attempt < 2 && !backup_ok; attempt++) {
+				static uint8_t marker[1024], mspare[32];
+				memset(marker, erase_byte, ps);
+				append_le_uint32(marker, (uint32_t)b | 0x80000000);
+				mcio_mcCalcPageEcc(marker, mspare, ps);
+				backup_ok = (Card_EraseBlock(b2, NULL, NULL) == sceMcResSucceed)
+					&& (Card_EraseBlock(b1, NULL, NULL) == sceMcResSucceed)
+					&& (Card_WritePageData(b2 * bs, marker, mspare) == sceMcResSucceed)
+					&& (stg_write_pages(b1, &st->cur[b][0]) == 0)
+					&& (stg_verify_pages(b1, &st->cur[b][0], rpage, rspare) == 0)
+					&& (Card_WritePageData(b2 * bs + 1, marker, mspare) == sceMcResSucceed);
+			}
+			/* only touch the real block once its backup is safely in place; if writing
+			 * it fails, the marker stays so the next mount restores it from the backup */
+			for (int attempt = 0; attempt < 2 && backup_ok && !good; attempt++)
+				good = (Card_EraseBlock(b, NULL, NULL) == sceMcResSucceed)
+					&& (stg_write_pages(b, &st->cur[b][0]) == 0)
+					&& (stg_verify_pages(b, &st->cur[b][0], rpage, rspare) == 0);
+			if (good && held_data && b1 >= 0)
+				good = (Card_EraseBlock(b2, NULL, NULL) == sceMcResSucceed);	/* done: clear the marker */
+			if (!good) {
+				*failedBlock = b;
+				r = MCIO_COPY_WRITE_ERROR;
+			}
+		}
+		if (progress)
+			progress(2, (int)todo.size(), (int)todo.size(), "");
+	}
+
+	mcio_stage = NULL;
+	delete st;
+	memset((void *)&mcio_devinfo, 0, sizeof(mcio_devinfo));
+	Card_InvFileHandles();
+	Card_ClearCache();
+	return r;
+}
+
 int mcio_mcGetAvailableSpace(int *cardfree)
 {
 	register int r;
@@ -4186,8 +4994,10 @@ int mcio_mcGetAvailableSpace(int *cardfree)
 		return sceMcResNoFormat;
 
 	r = Card_FindFree(0);
-	if (r == sceMcResFullDevice)
-		*cardfree = 0;
+	if (r == sceMcResFullDevice) {
+		*cardfree = 0;	/* was overwritten with a negative number */
+		return 0;
+	}
 	else if (r < 0)
 		return r;
 

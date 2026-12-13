@@ -78,6 +78,30 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 #define MCIO_FMT_TOO_MANY_BAD	(-200)	/* more than 16 damaged blocks */
 #define MCIO_FMT_BLOCK0_BAD	(-201)	/* block 0 (the superblock) is damaged */
 #define MCIO_FMT_BAD_GEOMETRY	(-202)	/* the card reported an unusable size/layout */
+
+/* copying saves from a .ps2 image onto a card, one save at a time */
+#define MCIO_COPY_DONE            0	/* copied and checked */
+#define MCIO_COPY_ALREADY_THERE   1	/* a save with that folder name is already on the card; left alone */
+#define MCIO_COPY_NO_ROOM         2	/* not enough free space for it */
+#define MCIO_COPY_FAILED          3	/* writing it failed; any partial copy was removed */
+#define MCIO_COPY_FAILED_SOURCE   4	/* the save is damaged in the image file */
+#define MCIO_COPY_UNSUPPORTED     5	/* has folders inside it (not a normal PS2 save) */
+#define MCIO_COPY_BAD_IMAGE       (-210)	/* the loaded data isn't a readable .ps2 card image */
+#define MCIO_COPY_NOT_FORMATTED   (-211)	/* the card isn't formatted */
+#define MCIO_COPY_READ_ERROR      (-212)	/* part of the card could not be read reliably; nothing was written */
+#define MCIO_COPY_WRITE_ERROR     (-213)	/* a block could not be written to the card (see failedBlock) */
+struct mcio_copy_result {
+	char name[33];
+	int status;
+	int error;
+};
+int mcio_imgListSaves(const uint8_t *img, uint64_t len, char names[][33], int maxnames);
+int mcio_mcCopySavesFromImage(const uint8_t *img, uint64_t len,
+	void (*progress)(int done, int total, const char *name),
+	struct mcio_copy_result *results, int maxresults);
+int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
+	void (*progress)(int stage, int done, int total, const char *name),
+	struct mcio_copy_result *results, int maxresults, int *failedBlock);
 int mcio_mcRemove(char *filename);
 int mcio_mcRmDir(char *dirname);
 int mcio_mcGetKelfContentKeyOffset(uint8_t *KelfHeader);

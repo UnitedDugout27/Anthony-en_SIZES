@@ -41,6 +41,7 @@ BOOL ReadFromCard();
 BOOL WriteToCard();
 BOOL WriteToFile();
 BOOL FormatCard();
+BOOL AddSavesToCard();
 BOOL SetupWinUsb(DEVICE_DATA* deviceData);
 
 void SetProgressBar(int);
@@ -214,6 +215,7 @@ INT_PTR CALLBACK DialogProc(
 			case IDC_BUTTON_TOFILE:
 			case IDC_BUTTON_TOCARD:
 			case IDC_BUTTON_FORMAT:
+			case IDC_BUTTON_ADDSAVES:
 				//Read or Write
 				if (!isThreadRunning) // スレッドが実行中でない場合にのみ新しいスレッドを作成
 				{
@@ -266,6 +268,7 @@ DWORD WINAPI ReadorWrite(LPVOID lpParam)
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_TOFILE), FALSE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_TOCARD), FALSE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FORMAT), FALSE);
+	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_ADDSAVES), FALSE);
 
 	WPARAM wParam = (WPARAM)lpParam;
 
@@ -289,12 +292,17 @@ DWORD WINAPI ReadorWrite(LPVOID lpParam)
 	{
 		FormatCard();
 	}
+	else if (LOWORD(wParam) == IDC_BUTTON_ADDSAVES)
+	{
+		AddSavesToCard();
+	}
 
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FROMFILE), TRUE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FROMCARD), TRUE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_TOFILE), TRUE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_TOCARD), TRUE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FORMAT), TRUE);
+	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_ADDSAVES), TRUE);
 
 	isThreadRunning = FALSE; // スレッドの実行が終了したことを示す
 	WaitForSingleObject(hThread, INFINITE);
@@ -721,7 +729,7 @@ BOOL FormatCard()
 				_T("Format finished.\n\nThe %d MB card is formatted and ready to use.\n\n")
 				_T("%d damaged block(s) %s: %s.\nSaves will never be stored there, so the card has slightly less free space.\n\n")
 				_T("Don't use 'to Card' on this card: restoring a whole card image replaces this list of damaged blocks. ")
-				_T("Copy saves onto it on a PS2 instead."),
+				_T("Use 'Add Saves to Card' instead, which keeps saves off the damaged blocks."),
 				cardsize / (1024 * 1024), nbad, fullTest ? _T("were found and recorded") : _T("recorded by an earlier format are kept"), badText);
 		}
 		MessageBox(m_hWnd, msg, szTitle, MB_OK | MB_ICONINFORMATION);
@@ -754,6 +762,182 @@ BOOL FormatCard()
 	}
 	MessageBox(m_hWnd, msg, szTitle, MB_OK | MB_ICONERROR);
 	return FALSE;
+}
+
+//読み込んだイメージのセーブを1つずつカードにコピーする(既存のセーブは残す)
+static void AddSavesProgress(int stage, int done, int total, const char *name)
+{
+	static int lastStage = 0;
+	if (stage != lastStage || done == 0)
+	{
+		SetProgressBar(total > 0 ? total : 1);
+		lastStage = stage;
+	}
+	SetProgressBarPos(done);
+	TCHAR status[160];
+	if (stage == 1)
+	{
+		CA2T tname(name, 932);
+		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Preparing save %d of %d: %s"), done + 1 > total ? total : done + 1, total, (LPCTSTR)tname);
+	}
+	else
+	{
+		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Writing to card: block %d of %d - don't unplug"), done, total);
+	}
+	SetStatus(status);
+}
+
+static void AppendNames(TCHAR *out, size_t outLen, struct mcio_copy_result *res, int n, int status)
+{
+	int shown = 0, total = 0;
+	for (int i = 0; i < n; i++)
+	{
+		if (res[i].status != status)
+			continue;
+		total++;
+		if (shown < 8)
+		{
+			CA2T tname(res[i].name, 932);
+			_tcscat_s(out, outLen, _T("\n    "));
+			_tcscat_s(out, outLen, tname);
+			shown++;
+		}
+	}
+	if (total > shown)
+	{
+		TCHAR more[64];
+		_stprintf_s(more, sizeof(more) / sizeof(more[0]), _T("\n    ...and %d more"), total - shown);
+		_tcscat_s(out, outLen, more);
+	}
+}
+
+BOOL AddSavesToCard()
+{
+	//イメージが読み込まれているか確認
+	static char names[4096][33];
+	int nsaves = mcio_imgListSaves(byteMemDat.Byte, sizeof(byteMemDat), names, 4096);
+	if (nsaves <= 0)
+	{
+		MessageBox(m_hWnd,
+			nsaves == 0 ? _T("The loaded card image has no saves on it.")
+			            : _T("Open a .ps2 card image first, with 'from File' (or by double-clicking the file), then click 'Add Saves to Card'."),
+			szTitle, MB_OK | MB_ICONINFORMATION);
+		return FALSE;
+	}
+
+	TCHAR ask[512];
+	_stprintf_s(ask, sizeof(ask) / sizeof(ask[0]),
+		_T("Add the %d save(s) from %s to the memory card in the adapter?\n\n")
+		_T("Saves already on the card are kept. A save that is already on the card (same name) is skipped. ")
+		_T("Saves are never put on damaged blocks.\n\nThe card must be formatted."),
+		nsaves, g_loadedName[0] ? g_loadedName : _T("the loaded image"));
+	if (MessageBox(m_hWnd, ask, szTitle, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+	{
+		return FALSE;
+	}
+
+	SetStatus(_T("Connecting to adapter..."));
+	if (usbd_attach_device(0, 0))
+	{
+		MessageBox(m_hWnd, _T("Could not connect to the USB memory card adapter.\nCheck it is plugged in and uses the WinUSB driver."), szTitle, MB_OK);
+		usbd_detach_device();
+		SetStatus(NULL);
+		return FALSE;
+	}
+	SetStatus(_T("Reading card..."));
+	mcio_init();
+
+	struct mcio_copy_result *res = (struct mcio_copy_result *)calloc(4096, sizeof(struct mcio_copy_result));
+	if (!res)
+	{
+		usbd_detach_device();
+		SetStatus(NULL);
+		return FALSE;
+	}
+	int failedBlock = -1;
+	int r = mcio_mcCopySavesToCard(byteMemDat.Byte, sizeof(byteMemDat), AddSavesProgress, res, 4096, &failedBlock);
+	usbd_detach_device();
+	SetStatus(NULL);
+
+	static TCHAR msg[4096];
+	msg[0] = 0;
+	BOOL ok = FALSE;
+	if (r == MCIO_COPY_NOT_FORMATTED)
+	{
+		_tcscpy_s(msg, sizeof(msg) / sizeof(msg[0]), _T("The memory card isn't formatted (or couldn't be read).\n\nUse 'Format Card' first, then try again. Nothing was written."));
+	}
+	else if (r == MCIO_COPY_BAD_IMAGE)
+	{
+		_tcscpy_s(msg, sizeof(msg) / sizeof(msg[0]), _T("The loaded card image couldn't be read. Nothing was written."));
+	}
+	else if (r == MCIO_COPY_READ_ERROR)
+	{
+		_tcscpy_s(msg, sizeof(msg) / sizeof(msg[0]),
+			_T("Part of the memory card couldn't be read reliably, so nothing was written to it.\n\n")
+			_T("Reconnect the adapter, reinsert the card and try again."));
+	}
+	else if (r == MCIO_COPY_WRITE_ERROR)
+	{
+		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
+			_T("Writing to the memory card failed at block %d.\n\n")
+			_T("The card was kept in a usable state: the saves that were already on it are safe, and the new saves were either added or not added at all. ")
+			_T("Reinsert the card and try again (if a block write was interrupted, it is finished automatically the next time the card is read).\n\n")
+			_T("If it keeps failing at the same block, run a full 'Format Card' to check the card for damage."),
+			failedBlock);
+	}
+	else if (r < 0)
+	{
+		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
+			_T("The adapter couldn't talk to the memory card (code %d). Nothing was written.\n\nReconnect the adapter, reinsert the card and try again."), r);
+	}
+	else
+	{
+		int count[6] = { 0 };
+		for (int i = 0; i < r && i < 4096; i++)
+			if (res[i].status >= 0 && res[i].status < 6)
+				count[res[i].status]++;
+		ok = (count[MCIO_COPY_FAILED] == 0 && count[MCIO_COPY_FAILED_SOURCE] == 0);
+		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]), _T("Added %d save(s) to the memory card, and checked them."), count[MCIO_COPY_DONE]);
+		if (count[MCIO_COPY_ALREADY_THERE])
+		{
+			TCHAR line[128];
+			_stprintf_s(line, sizeof(line) / sizeof(line[0]), _T("\n\n%d already on the card (skipped):"), count[MCIO_COPY_ALREADY_THERE]);
+			_tcscat_s(msg, sizeof(msg) / sizeof(msg[0]), line);
+			AppendNames(msg, sizeof(msg) / sizeof(msg[0]), res, r, MCIO_COPY_ALREADY_THERE);
+		}
+		if (count[MCIO_COPY_NO_ROOM])
+		{
+			TCHAR line[128];
+			_stprintf_s(line, sizeof(line) / sizeof(line[0]), _T("\n\n%d didn't fit (the card is full):"), count[MCIO_COPY_NO_ROOM]);
+			_tcscat_s(msg, sizeof(msg) / sizeof(msg[0]), line);
+			AppendNames(msg, sizeof(msg) / sizeof(msg[0]), res, r, MCIO_COPY_NO_ROOM);
+		}
+		if (count[MCIO_COPY_FAILED_SOURCE])
+		{
+			TCHAR line[128];
+			_stprintf_s(line, sizeof(line) / sizeof(line[0]), _T("\n\n%d are damaged in the .ps2 file and were skipped:"), count[MCIO_COPY_FAILED_SOURCE]);
+			_tcscat_s(msg, sizeof(msg) / sizeof(msg[0]), line);
+			AppendNames(msg, sizeof(msg) / sizeof(msg[0]), res, r, MCIO_COPY_FAILED_SOURCE);
+		}
+		if (count[MCIO_COPY_UNSUPPORTED])
+		{
+			TCHAR line[128];
+			_stprintf_s(line, sizeof(line) / sizeof(line[0]), _T("\n\n%d have an unusual layout and were skipped:"), count[MCIO_COPY_UNSUPPORTED]);
+			_tcscat_s(msg, sizeof(msg) / sizeof(msg[0]), line);
+			AppendNames(msg, sizeof(msg) / sizeof(msg[0]), res, r, MCIO_COPY_UNSUPPORTED);
+		}
+		if (count[MCIO_COPY_FAILED])
+		{
+			TCHAR line[128];
+			_stprintf_s(line, sizeof(line) / sizeof(line[0]), _T("\n\n%d couldn't be copied:"), count[MCIO_COPY_FAILED]);
+			_tcscat_s(msg, sizeof(msg) / sizeof(msg[0]), line);
+			AppendNames(msg, sizeof(msg) / sizeof(msg[0]), res, r, MCIO_COPY_FAILED);
+		}
+	}
+	free(res);
+	SetProgressBarPos(0);
+	MessageBox(m_hWnd, msg, szTitle, MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+	return ok;
 }
 
 //メモリーカードに書き込む。
