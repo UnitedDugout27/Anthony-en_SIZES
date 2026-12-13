@@ -4728,7 +4728,7 @@ int mcio_mcCopySavesFromImage(const uint8_t *img, uint64_t len,
 }
 
 /* what went wrong in the last failed block write, for the error message */
-static char mcio_copy_problem[256] = "";
+static char mcio_copy_problem[640] = "";
 
 /* write a block's pages (skipping blank ones) to the real card */
 static int stg_write_pages(int blk, uint8_t *content)
@@ -4802,11 +4802,69 @@ static int stg_verify_pages(int blk, uint8_t *content, uint8_t *rpage, uint8_t *
 	return 0;
 }
 
+/* the card's security handshake, as done before formatting */
+static void stg_handshake(void)
+{
+	CardAuth_Reset();
+	Card_Authentificate();
+	Card_Validate();
+	Card_SetTerminationCode();
+}
+
+/* send the erase commands by hand and record what the card answers, for the error message */
+static void stg_probe_erase(int blk, char *out, int outsize)
+{
+	McStage *st = mcio_stage;
+	struct usbio_data *io = (struct usbio_data *)stg_io;
+	int len = 0;
+
+	memset(io->mc_data, 0, 9);
+	io->mc_data[0] = 0x81;
+	io->mc_data[1] = 0x21;
+	append_le_uint32(&io->mc_data[2], (uint32_t)(blk * st->ppb));
+	io->mc_data[6] = stg_edc(&io->mc_data[2], 4);
+	io->mc_data_len = 9;
+	append_le_uint16((uint8_t *)&io->dev_data, 0x42aa);
+	int w = usbd_bulk_write(stg_io, io->mc_data_len + USBIO_DATA_HDRLEN);
+	int rd = usbd_bulk_read(stg_io, sizeof(stg_io));
+	len += snprintf(out + len, outsize - len, "card replies: 21 -> sent %d got %d [%04X %02X %02X %02X %02X %02X %02X %02X %02X %02X]",
+		w, rd, read_le_uint16((uint8_t *)&io->dev_data), io->mc_data[0], io->mc_data[1], io->mc_data[2], io->mc_data[3],
+		io->mc_data[4], io->mc_data[5], io->mc_data[6], io->mc_data[7], io->mc_data[8]);
+
+	memset(io->mc_data, 0, 4);
+	io->mc_data[0] = 0x81;
+	io->mc_data[1] = 0x82;
+	io->mc_data_len = 4;
+	append_le_uint16((uint8_t *)&io->dev_data, 0x42aa);
+	w = usbd_bulk_write(stg_io, io->mc_data_len + USBIO_DATA_HDRLEN);
+	rd = usbd_bulk_read(stg_io, sizeof(stg_io));
+	len += snprintf(out + len, outsize - len, "; 82 -> got %d [%04X %02X %02X %02X %02X]",
+		rd, read_le_uint16((uint8_t *)&io->dev_data), io->mc_data[0], io->mc_data[1], io->mc_data[2], io->mc_data[3]);
+
+	memset(io->mc_data, 0, 4);
+	io->mc_data[0] = 0x81;
+	io->mc_data[1] = 0x12;
+	io->mc_data_len = 4;
+	append_le_uint16((uint8_t *)&io->dev_data, 0x42aa);
+	w = usbd_bulk_write(stg_io, io->mc_data_len + USBIO_DATA_HDRLEN);
+	rd = usbd_bulk_read(stg_io, sizeof(stg_io));
+	snprintf(out + len, outsize - len, "; 12 -> got %d [%04X %02X %02X %02X %02X]",
+		rd, read_le_uint16((uint8_t *)&io->dev_data), io->mc_data[0], io->mc_data[1], io->mc_data[2], io->mc_data[3]);
+}
+
 static int stg_erase(int blk)
 {
 	int r = Card_EraseBlock(blk, NULL, NULL);
-	if (r != sceMcResSucceed)
-		snprintf(mcio_copy_problem, sizeof(mcio_copy_problem), "block %d: erasing it failed (code %d)", blk, r);
+	if (r != sceMcResSucceed) {
+		/* the card may want a fresh handshake: do it and try again */
+		stg_handshake();
+		r = Card_EraseBlock(blk, NULL, NULL);
+	}
+	if (r != sceMcResSucceed) {
+		char replies[200];
+		stg_probe_erase(blk, replies, sizeof(replies));
+		snprintf(mcio_copy_problem, sizeof(mcio_copy_problem), "block %d: erasing it failed (code %d); %s", blk, r, replies);
+	}
 	return r == sceMcResSucceed;
 }
 
@@ -5018,8 +5076,10 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 	if (n >= 0 && st->error)
 		r = MCIO_COPY_READ_ERROR;	/* part of the card couldn't be read reliably */
 
-	/* 2. write each changed block to the real card once, and read it back */
+	/* 2. write each changed block to the real card once, and read it back.
+	 * Start with a fresh handshake, as a format does before it erases. */
 	if (r >= 0) {
+		stg_handshake();
 		uint8_t erase_byte = (fl & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
 		std::vector<int> todo;
 		for (int b = 0; b < st->blocks; b++)
@@ -5075,7 +5135,7 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 			if (good && held_data && b1 >= 0)
 				good = stg_erase(b2);	/* done: clear the marker */
 			if (!good) {
-				char detail[256];
+				char detail[640];
 				snprintf(detail, sizeof(detail), "%s (writing %s block %d, the %d%s of %d blocks to write)",
 					mcio_copy_problem, (held_data && b1 >= 0) ? "protected" : "new-data", b,
 					(int)k + 1, (k == 0) ? "st" : (k == 1) ? "nd" : (k == 2) ? "rd" : "th", (int)todo.size());

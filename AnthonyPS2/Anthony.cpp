@@ -878,7 +878,7 @@ BOOL AddSavesToCard()
 	}
 	else if (r == MCIO_COPY_WRITE_ERROR)
 	{
-		char detail[256] = { 0 };
+		char detail[640] = { 0 };
 		mcio_mcLastCopyProblem(detail, sizeof(detail));
 		CA2T tdetail(detail);
 		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
