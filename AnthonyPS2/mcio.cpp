@@ -219,8 +219,13 @@ static int mcio_bulk_read(uint8_t *buf, int bsize)
 {
 	if (!mcio_stage_active)
 		return usbd_bulk_read(buf, bsize);
-	append_le_uint16(stg_frame, 0x5a55);
-	memcpy(buf, stg_frame, bsize < (int)sizeof(stg_frame) ? bsize : (int)sizeof(stg_frame));
+	/* reply: status, then the data. The two header bytes in between (length and
+	 * padding) are left as they are: the real adapter rejects requests whose
+	 * padding byte isn't 0, and this buffer is reused for the next request. */
+	append_le_uint16(buf, 0x5a55);
+	if (bsize > USBIO_DATA_HDRLEN)
+		memcpy(buf + USBIO_DATA_HDRLEN, stg_frame + USBIO_DATA_HDRLEN,
+			(bsize < (int)sizeof(stg_frame) ? bsize : (int)sizeof(stg_frame)) - USBIO_DATA_HDRLEN);
 	return bsize;
 }
 
@@ -5115,6 +5120,10 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 	mcio_copy_progress = progress;
 	n = mcio_mcCopySavesFromImage(img, len, progress ? mcio_copy_progress_stage1 : NULL, results, maxresults);
 	mcio_stage_active = 0;
+
+	/* the shared request buffer goes back to the real adapter: make sure its
+	 * header padding byte is 0 again, whatever happened in memory */
+	iodata->pad = 0;
 
 	r = n;
 	if (n >= 0 && st->error)
