@@ -74,6 +74,10 @@ int mcio_mcReadPageWithEcc(int pagenum, void *buf, void *eccbuf);
 int mcio_mcWriteBlock(int block, uint8_t **pagedata, uint8_t **eccbuf);
 int mcio_mcUnformat(void);
 int mcio_mcFormat(void);
+int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int total), int *badBlocks, int *badCount);
+#define MCIO_FMT_TOO_MANY_BAD	(-200)	/* more than 16 damaged blocks */
+#define MCIO_FMT_BLOCK0_BAD	(-201)	/* block 0 (the superblock) is damaged */
+#define MCIO_FMT_BAD_GEOMETRY	(-202)	/* the card reported an unusable size/layout */
 int mcio_mcRemove(char *filename);
 int mcio_mcRmDir(char *dirname);
 int mcio_mcGetKelfContentKeyOffset(uint8_t *KelfHeader);

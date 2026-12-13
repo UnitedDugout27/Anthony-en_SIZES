@@ -40,6 +40,7 @@ static void SetStatus(LPCTSTR status);
 BOOL ReadFromCard();
 BOOL WriteToCard();
 BOOL WriteToFile();
+BOOL FormatCard();
 BOOL SetupWinUsb(DEVICE_DATA* deviceData);
 
 void SetProgressBar(int);
@@ -212,6 +213,7 @@ INT_PTR CALLBACK DialogProc(
 			case IDC_BUTTON_FROMCARD:
 			case IDC_BUTTON_TOFILE:
 			case IDC_BUTTON_TOCARD:
+			case IDC_BUTTON_FORMAT:
 				//Read or Write
 				if (!isThreadRunning) // スレッドが実行中でない場合にのみ新しいスレッドを作成
 				{
@@ -263,6 +265,7 @@ DWORD WINAPI ReadorWrite(LPVOID lpParam)
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FROMCARD), FALSE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_TOFILE), FALSE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_TOCARD), FALSE);
+	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FORMAT), FALSE);
 
 	WPARAM wParam = (WPARAM)lpParam;
 
@@ -282,11 +285,16 @@ DWORD WINAPI ReadorWrite(LPVOID lpParam)
 	{
 		WriteToCard();
 	}
+	else if (LOWORD(wParam) == IDC_BUTTON_FORMAT)
+	{
+		FormatCard();
+	}
 
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FROMFILE), TRUE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FROMCARD), TRUE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_TOFILE), TRUE);
 	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_TOCARD), TRUE);
+	EnableWindow(GetDlgItem(m_hWnd, IDC_BUTTON_FORMAT), TRUE);
 
 	isThreadRunning = FALSE; // スレッドの実行が終了したことを示す
 	WaitForSingleObject(hThread, INFINITE);
@@ -620,6 +628,132 @@ BOOL WriteToFile()
 	}
 	pDlg->Release();
 	return TRUE;
+}
+
+//PS2メモリーカードをフォーマットする(Memory Card Annihilatorの「Format」に相当)
+static int g_fmtLastStage = 0;
+static void FormatProgress(int stage, int done, int total)
+{
+	if (stage != g_fmtLastStage || done <= 1)
+	{
+		SetProgressBar(total);
+		g_fmtLastStage = stage;
+	}
+	SetProgressBarPos(done);
+	TCHAR status[128];
+	if (stage == 1)
+		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Testing block %d of %d..."), done, total);
+	else
+		_tcscpy_s(status, sizeof(status) / sizeof(status[0]), _T("Writing the file system..."));
+	SetStatus(status);
+}
+
+BOOL FormatCard()
+{
+	if (MessageBox(m_hWnd,
+		_T("Format the memory card in the adapter?\n\n")
+		_T("Everything on the card will be erased. This cannot be undone."),
+		szTitle, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+	{
+		return FALSE;
+	}
+	int answer = MessageBox(m_hWnd,
+		_T("Test every block of the card for damage first?\n\n")
+		_T("Yes - Full format: finds damaged areas and keeps saves off them. ")
+		_T("Recommended for used or second-hand cards. Takes about one and a half times as long as writing a whole card image with 'to Card'.\n\n")
+		_T("No - Quick format: the same as formatting on a PS2. Much faster."),
+		szTitle, MB_YESNOCANCEL | MB_ICONQUESTION);
+	if (answer == IDCANCEL)
+	{
+		return FALSE;
+	}
+	BOOL fullTest = (answer == IDYES);
+
+	SetStatus(_T("Connecting to adapter..."));
+	if (usbd_attach_device(0, 0))
+	{
+		MessageBox(m_hWnd, _T("Could not connect to the USB memory card adapter.\nCheck it is plugged in and uses the WinUSB driver."), szTitle, MB_OK);
+		usbd_detach_device();
+		SetStatus(NULL);
+		return FALSE;
+	}
+	SetStatus(_T("Detecting card..."));
+	mcio_init();	//未フォーマットのカードではエラーを返すが問題ない
+
+	g_fmtLastStage = 0;
+	SetProgressBar(1);
+	SetProgressBarPos(0);
+	int bad[32] = { 0 };
+	int nbad = 0;
+	int r = mcio_mcFormatCard(fullTest ? 1 : 0, FormatProgress, bad, &nbad);
+
+	//結果表示用にカードの容量を取得
+	int pagesize = 0, blocksize = 0, cardsize = 0, cardflags = 0;
+	if (r == 0)
+	{
+		mcio_mcGetRawInfo(&pagesize, &blocksize, &cardsize, &cardflags);
+	}
+	usbd_detach_device();
+	SetStatus(NULL);
+
+	TCHAR badText[400] = { 0 };
+	for (int i = 0; i < nbad && i < 32; i++)
+	{
+		TCHAR one[16];
+		_stprintf_s(one, sizeof(one) / sizeof(one[0]), i == 0 ? _T("%d") : _T(", %d"), bad[i]);
+		_tcscat_s(badText, sizeof(badText) / sizeof(badText[0]), one);
+	}
+
+	TCHAR msg[1024];
+	if (r == 0)
+	{
+		SetProgressBarPos(0x7fffffff);
+		if (nbad == 0)
+		{
+			_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
+				_T("Format finished.\n\nThe %d MB card is formatted and ready to use.%s"),
+				cardsize / (1024 * 1024),
+				fullTest ? _T("\nNo damaged blocks were found.") : _T(""));
+		}
+		else
+		{
+			_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
+				_T("Format finished.\n\nThe %d MB card is formatted and ready to use.\n\n")
+				_T("%d damaged block(s) %s: %s.\nSaves will never be stored there, so the card has slightly less free space.\n\n")
+				_T("Don't use 'to Card' on this card: restoring a whole card image replaces this list of damaged blocks. ")
+				_T("Copy saves onto it on a PS2 instead."),
+				cardsize / (1024 * 1024), nbad, fullTest ? _T("were found and recorded") : _T("recorded by an earlier format are kept"), badText);
+		}
+		MessageBox(m_hWnd, msg, szTitle, MB_OK | MB_ICONINFORMATION);
+		return TRUE;
+	}
+
+	if (r == MCIO_FMT_TOO_MANY_BAD)
+	{
+		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
+			_T("The card was NOT formatted.\n\nMore than 16 damaged blocks were found (%s, ...). ")
+			_T("A PS2 memory card can only work around 16, so this card is too damaged to use."), badText);
+	}
+	else if (r == MCIO_FMT_BLOCK0_BAD)
+	{
+		_tcscpy_s(msg, sizeof(msg) / sizeof(msg[0]),
+			_T("The card was NOT formatted.\n\nBlock 0 is damaged. That is where every PS2 memory card keeps its main header, ")
+			_T("so this card can't be used."));
+	}
+	else if (r == MCIO_FMT_BAD_GEOMETRY)
+	{
+		_tcscpy_s(msg, sizeof(msg) / sizeof(msg[0]),
+			_T("The card was NOT formatted.\n\nThe card reported a size or layout this tool doesn't recognise as a PS2 memory card. ")
+			_T("Is it a PS1 card?"));
+	}
+	else
+	{
+		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
+			_T("Formatting failed (code %d).\n\nThe adapter lost contact with the card, or the card stopped responding. ")
+			_T("Reconnect the adapter, reinsert the card and try again. The card may now show as unformatted until it is formatted successfully."), r);
+	}
+	MessageBox(m_hWnd, msg, szTitle, MB_OK | MB_ICONERROR);
+	return FALSE;
 }
 
 //メモリーカードに書き込む。
@@ -1117,7 +1251,7 @@ BOOL SetupWinUsb(DEVICE_DATA* deviceData)
 void SetProgressBar(int max)
 {
 	HWND hProg = GetDlgItem(m_hWnd, IDC_PROGRESS1);
-	SendMessage(hProg, PBM_SETRANGE, 0, MAKELPARAM(0, max));
+	SendMessage(hProg, PBM_SETRANGE32, 0, max);	//32MB以上のカードはページ数が65535を超えるため32ビット版を使う
 	SendMessage(hProg, PBM_SETSTEP, 1, 0);
 }
 

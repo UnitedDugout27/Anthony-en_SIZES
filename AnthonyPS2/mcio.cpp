@@ -325,7 +325,8 @@ static int mcio_chrpos(char *str, char chr)
 void mcio_getmcrtime(struct sceMcStDateTime *mc_time)
 {
 	time_t rawtime;
-	struct tm *ptm = 0;
+	struct tm tmv;	/* was a null pointer, which crashed when a folder was created */
+	struct tm *ptm = &tmv;
 
 	time(&rawtime);
 	gmtime_s(ptm, &rawtime);
@@ -2721,17 +2722,18 @@ lbl1:
 	/* set superblock magic & version */
 	memset((void *)&mcdi->magic, 0, sizeof(mcdi->magic) + sizeof(mcdi->version));
 	memcpy((uint8_t *)mcdi->magic, SUPERBLOCK_MAGIC, sizeof(mcdi->magic));
-	memcpy((uint8_t *)mcdi->version, SUPERBLOCK_VERSION, sizeof(mcdi->version));
+	memcpy((uint8_t *)mcdi->version, SUPERBLOCK_VERSION, strlen(SUPERBLOCK_VERSION));	/* the rest stays zero */
 
 	uint16_t blocksize = read_le_uint16((uint8_t *)&mcdi->blocksize);
 	uint32_t cluster_size = read_le_uint32((uint8_t *)&mcdi->cluster_size);
 	uint32_t clusters_per_card = read_le_uint32((uint8_t *)&mcdi->clusters_per_card);
 	uint32_t FATentries_per_cluster = read_le_uint32((uint8_t *)&mcdi->FATentries_per_cluster);
 
-	size = blocksize;
+	/* clear the clusters of the first block (8 on a 16-page-block card, like a PS2 does) */
+	size = read_le_uint32((uint8_t *)&mcdi->clusters_per_block);
 	append_le_uint32((uint8_t *)&mcdi->cardform, -1);
 
-	if (blocksize <= 0)
+	if (size <= 0)
 		size = 8;
 
 	/* clear first 8 clusters */
@@ -4003,6 +4005,172 @@ void mcio_mcCalcPageEcc(uint8_t *pagebuf, uint8_t *sparebuf, int pagesize)
 	memset(sparebuf, 0, sparesize);
 	for (int i = 0; i < chunks; i++)
 		Card_DataChecksum(pagebuf + (i * 128), sparebuf + (i * 3));
+}
+
+/*
+ * mcio_mcTestBlock: check that a block of the card can be erased and written.
+ * Erases it, writes every bit of every page, reads it all back, then erases it
+ * again and checks the first page came back erased. Returns 1 if good, 0 if bad.
+ */
+static int mcio_mcTestBlock(int32_t block)
+{
+	struct MCDevInfo *mcdi = (struct MCDevInfo *)&mcio_devinfo;
+	uint16_t pagesize = read_le_uint16((uint8_t *)&mcdi->pagesize);
+	uint16_t blocksize = read_le_uint16((uint8_t *)&mcdi->blocksize);
+	int32_t sparesize = pagesize >> 5;
+	uint8_t erase_byte = (mcdi->cardflags & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
+	static uint8_t wpage[1024], wspare[32], rpage[1024], rspare[32];
+	int i, attempt;
+
+	for (attempt = 0; attempt < 2; attempt++) {	/* a second try, so a USB hiccup isn't mistaken for damage */
+		int good = 1;
+		if (Card_EraseBlock(block, NULL, NULL) != sceMcResSucceed)
+			good = 0;
+
+		/* program every bit, with matching ECC in the spare area */
+		memset(wpage, ~erase_byte, pagesize);
+		mcio_mcCalcPageEcc(wpage, wspare, pagesize);
+		for (i = 0; good && i < blocksize; i++) {
+			if (Card_WritePageData(block * blocksize + i, wpage, wspare) != sceMcResSucceed)
+				good = 0;
+		}
+		for (i = 0; good && i < blocksize; i++) {
+			if (Card_ReadPageData(block * blocksize + i, rpage, rspare) != sceMcResSucceed
+				|| memcmp(rpage, wpage, pagesize) != 0
+				|| ((mcdi->cardflags & CF_USE_ECC) && memcmp(rspare, wspare, sparesize) != 0))
+				good = 0;
+		}
+
+		/* erase again: every bit must come back */
+		if (good && Card_EraseBlock(block, NULL, NULL) != sceMcResSucceed)
+			good = 0;
+		for (i = 0; good && i < blocksize; i++) {
+			if (Card_ReadPageData(block * blocksize + i, rpage, rspare) != sceMcResSucceed)
+				good = 0;
+			for (int j = 0; good && j < pagesize; j++)
+				if (rpage[j] != erase_byte)
+					good = 0;
+		}
+
+		if (good)
+			return 1;
+	}
+	Card_EraseBlock(block, NULL, NULL);
+	return 0;
+}
+
+/*
+ * mcio_mcFormatCard: format a PS2 memory card the way a PS2 does (Sony's own
+ * formatting logic), whether or not it is formatted, corrupted, or holds a
+ * restored image from another card.
+ *   fullTest: 1 = first test every block for damage and keep saves off any
+ *             damaged block (slower); 0 = quick format, like a PS2.
+ *   progress: optional, called as progress(stage, done, total):
+ *             stage 1 = testing blocks, stage 2 = writing the file system.
+ *   badBlocks / badCount: optional, the damaged blocks found (up to 32).
+ * Returns 0 on success, or a negative error code.
+ */
+int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int total), int *badBlocks, int *badCount)
+{
+	struct MCDevInfo *mcdi = (struct MCDevInfo *)&mcio_devinfo;
+	int32_t oldbad[32], found[32];
+	int noldbad = 0, nfound = 0, i, r;
+
+	if (badCount)
+		*badCount = 0;
+
+	/* full handshake, also for cards that only answer after it */
+	CardAuth_Reset();
+	Card_Authentificate();
+	Card_Validate();
+	Card_ClearCache();
+	Card_SetTerminationCode();
+
+	/* read the old superblock, only to keep the list of damaged blocks a PS2 recorded */
+	r = Card_SetDeviceInfo();
+	if (r == sceMcResFailSetDeviceSpecs)
+		return sceMcResFailDetect;
+	if (r == sceMcResSucceed) {
+		for (i = 0; i < 32; i++) {
+			int32_t b = (int32_t)read_le_uint32((uint8_t *)&mcdi->bad_block_list[i]);
+			if (b < 0)
+				break;
+			oldbad[noldbad++] = b;
+		}
+	}
+
+	/* take the geometry from the card itself, never from an old superblock
+	 * (a restored image may describe a different card) */
+	memset((void *)mcdi, 0, sizeof(struct MCDevInfo));
+	if (Card_SetDeviceSpecs() != sceMcResSucceed)
+		return sceMcResFailDetect;
+
+	uint16_t pagesize = read_le_uint16((uint8_t *)&mcdi->pagesize);
+	uint16_t blocksize = read_le_uint16((uint8_t *)&mcdi->blocksize);
+	uint32_t clusters_per_card = read_le_uint32((uint8_t *)&mcdi->clusters_per_card);
+	uint32_t clusters_per_block = read_le_uint32((uint8_t *)&mcdi->clusters_per_block);
+	if (pagesize == 0 || pagesize > 1024 || (MCIO_CLUSTERSIZE % pagesize) != 0 || blocksize == 0 || blocksize > 32
+		|| clusters_per_block == 0 || clusters_per_card < clusters_per_block * 4)
+		return MCIO_FMT_BAD_GEOMETRY;
+	int32_t blocks = clusters_per_card / clusters_per_block;
+
+	/* a full format tests every block; a quick one keeps the old list, as a PS2 does */
+	if (fullTest) {
+		for (i = 0; i < blocks; i++) {
+			if (!mcio_mcTestBlock(i)) {
+				if (nfound < 32)
+					found[nfound] = i;
+				nfound++;
+				if (i == 0 || nfound > 16)
+					break;	/* the card can't be used, no point testing the rest */
+			}
+			if (progress)
+				progress(1, i + 1, blocks);
+		}
+	}
+	else {
+		for (i = 0; i < noldbad; i++)
+			if (oldbad[i] < blocks)
+				found[nfound++] = oldbad[i];
+	}
+
+	if (badCount)
+		*badCount = nfound;
+	for (i = 0; badBlocks && i < nfound && i < 32; i++)
+		badBlocks[i] = found[i];
+
+	/* the file system can avoid at most 16 damaged blocks */
+	if (nfound > 16)
+		return MCIO_FMT_TOO_MANY_BAD;
+	for (i = 0; i < nfound; i++)
+		if (found[i] == 0)
+			return MCIO_FMT_BLOCK0_BAD;	/* the superblock must live in block 0 */
+
+	/* hand the list to Sony's formatter as a version 1.2 card, so it is kept */
+	for (i = 0; i < 32; i++)
+		append_le_uint32((uint8_t *)&mcdi->bad_block_list[i], i < nfound ? (uint32_t)found[i] : 0xffffffff);
+	memcpy((uint8_t *)mcdi->magic, SUPERBLOCK_MAGIC, sizeof(mcdi->magic));
+	memset((uint8_t *)mcdi->version, 0, sizeof(mcdi->version));
+	memcpy((uint8_t *)mcdi->version, SUPERBLOCK_VERSION, strlen(SUPERBLOCK_VERSION));
+	append_le_uint32((uint8_t *)&mcdi->cardform, 1);
+	mcdi->cardtype = sceMcTypePS2;
+
+	if (progress)
+		progress(2, 0, 1);
+	Card_InitCache();
+	Card_ClearCache();
+	r = Card_Format();
+	if (progress)
+		progress(2, 1, 1);
+	if (r != sceMcResSucceed)
+		return r;
+
+	/* read it back the way AnthonyPS2 and a PS2 detect a card */
+	Card_ClearCache();
+	r = Card_SetDeviceInfo();
+	if (r != sceMcResSucceed)
+		return r;
+	return 0;
 }
 
 int mcio_mcGetAvailableSpace(int *cardfree)
