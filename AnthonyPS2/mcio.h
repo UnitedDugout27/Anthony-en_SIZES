@@ -102,6 +102,7 @@ int mcio_mcCopySavesFromImage(const uint8_t *img, uint64_t len,
 int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 	void (*progress)(int stage, int done, int total, const char *name),
 	struct mcio_copy_result *results, int maxresults, int *failedBlock);
+int mcio_mcLastCopyProblem(char *out, int outsize);
 int mcio_mcRemove(char *filename);
 int mcio_mcRmDir(char *dirname);
 int mcio_mcGetKelfContentKeyOffset(uint8_t *KelfHeader);

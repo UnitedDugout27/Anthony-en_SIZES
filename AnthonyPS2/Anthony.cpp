@@ -878,12 +878,15 @@ BOOL AddSavesToCard()
 	}
 	else if (r == MCIO_COPY_WRITE_ERROR)
 	{
+		char detail[256] = { 0 };
+		mcio_mcLastCopyProblem(detail, sizeof(detail));
+		CA2T tdetail(detail);
 		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
-			_T("Writing to the memory card failed at block %d.\n\n")
+			_T("Writing to the memory card failed at block %d.\n\nDetails: %s\n\n")
 			_T("The card was kept in a usable state: the saves that were already on it are safe, and the new saves were either added or not added at all. ")
 			_T("Reinsert the card and try again (if a block write was interrupted, it is finished automatically the next time the card is read).\n\n")
 			_T("If it keeps failing at the same block, run a full 'Format Card' to check the card for damage."),
-			failedBlock);
+			failedBlock, (LPCTSTR)tdetail);
 	}
 	else if (r < 0)
 	{

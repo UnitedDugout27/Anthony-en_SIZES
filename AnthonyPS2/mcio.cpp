@@ -4727,6 +4727,9 @@ int mcio_mcCopySavesFromImage(const uint8_t *img, uint64_t len,
 	return n;
 }
 
+/* what went wrong in the last failed block write, for the error message */
+static char mcio_copy_problem[256] = "";
+
 /* write a block's pages (skipping blank ones) to the real card */
 static int stg_write_pages(int blk, uint8_t *content)
 {
@@ -4737,23 +4740,74 @@ static int stg_write_pages(int blk, uint8_t *content)
 		int blank = 1;
 		for (int i = 0; i < st->stride && blank; i++)
 			blank = (pg[i] == erase_byte);
-		if (!blank && Card_WritePageData(blk * st->ppb + p, pg, pg + st->pagesize) != sceMcResSucceed)
-			return -1;
+		if (!blank) {
+			int r = Card_WritePageData(blk * st->ppb + p, pg, pg + st->pagesize);
+			if (r != sceMcResSucceed) {
+				snprintf(mcio_copy_problem, sizeof(mcio_copy_problem), "block %d page %d: writing it failed (code %d)", blk, p, r);
+				return -1;
+			}
+		}
 	}
 	return 0;
 }
 
-/* read a block back from the real card and compare it */
+int mcio_mcLastCopyProblem(char *out, int outsize)
+{
+	snprintf(out, outsize, "%s", mcio_copy_problem);
+	return mcio_copy_problem[0] != 0;
+}
+
+/* read a block back from the real card and compare it: the data, and the
+ * ECC bytes of the spare area (3 per 128 bytes; Sony's driver ignores the rest) */
 static int stg_verify_pages(int blk, uint8_t *content, uint8_t *rpage, uint8_t *rspare)
 {
 	McStage *st = mcio_stage;
+	int eccbytes = (st->pagesize >> 7) * 3;
 	for (int p = 0; p < st->ppb; p++) {
 		uint8_t *pg = content + (size_t)p * st->stride;
-		if (stg_real_read_page(blk * st->ppb + p, rpage, rspare) != 0 || memcmp(rpage, pg, st->pagesize) != 0
-			|| ((st->flags & CF_USE_ECC) && memcmp(rspare, pg + st->pagesize, st->spare) != 0))
+		/* read back with Sony's own page read: the same path a full format uses */
+		memset(rspare, 0, 32);
+		int rr = Card_ReadPageData(blk * st->ppb + p, rpage, rspare);
+		if (rr != sceMcResSucceed) {
+			snprintf(mcio_copy_problem, sizeof(mcio_copy_problem), "block %d page %d: reading it back failed (code %d)", blk, p, rr);
 			return -1;
+		}
+		int ndiff = 0, first = -1;
+		for (int i = 0; i < st->pagesize; i++)
+			if (rpage[i] != pg[i]) {
+				if (first < 0)
+					first = i;
+				ndiff++;
+			}
+		if (ndiff) {
+			/* a second opinion from the other page reader, to tell a bad write from a bad read */
+			static uint8_t page2[1024], spare2[32];
+			int r2 = stg_real_read_page(blk * st->ppb + p, page2, spare2);
+			int same2 = (r2 == 0) && memcmp(page2, pg, st->pagesize) == 0;
+			snprintf(mcio_copy_problem, sizeof(mcio_copy_problem),
+				"block %d page %d: %d data byte(s) read back wrong, first at byte %d (wrote %02X, read %02X); second read %s",
+				blk, p, ndiff, first, pg[first], rpage[first], r2 ? "failed" : (same2 ? "matched" : "also wrong"));
+			return -1;
+		}
+		if (st->flags & CF_USE_ECC) {
+			for (int i = 0; i < eccbytes; i++)
+				if (rspare[i] != pg[st->pagesize + i]) {
+					snprintf(mcio_copy_problem, sizeof(mcio_copy_problem),
+						"block %d page %d: ECC byte %d read back wrong (wrote %02X, read %02X)",
+						blk, p, i, pg[st->pagesize + i], rspare[i]);
+					return -1;
+				}
+		}
 	}
 	return 0;
+}
+
+static int stg_erase(int blk)
+{
+	int r = Card_EraseBlock(blk, NULL, NULL);
+	if (r != sceMcResSucceed)
+		snprintf(mcio_copy_problem, sizeof(mcio_copy_problem), "block %d: erasing it failed (code %d)", blk, r);
+	return r == sceMcResSucceed;
 }
 
 /* --- reading the staged card's file system, to order the final writes --- */
@@ -4770,13 +4824,77 @@ static int stg_cluster(int cluster, uint8_t *out)
 	return 0;
 }
 
+/* a cluster as it was on the card before the copy (only blocks read from the card) */
+static int stg_cluster_orig(int cluster, uint8_t *out)
+{
+	McStage *st = mcio_stage;
+	int ppc = MCIO_CLUSTERSIZE / st->pagesize;
+	for (int k = 0; k < ppc; k++) {
+		int page = cluster * ppc + k, blk = page / st->ppb;
+		if (blk < 0 || blk >= st->blocks || !st->known[blk])
+			return -1;
+		memcpy(out + k * st->pagesize, &st->orig[blk][(size_t)(page % st->ppb) * st->stride], st->pagesize);
+	}
+	return 0;
+}
+
+/*
+ * Which blocks held data the card's file system was using before the copy:
+ * the header and file table area, and every block with a cluster in use in the
+ * old file table. Other blocks may still hold old leftovers (a quick format
+ * doesn't erase them, just like on a PS2), but nothing points to them, so they
+ * can be written directly. If the old file table can't be read, every block
+ * that wasn't blank is treated as in use (the safe choice).
+ */
+static std::vector<uint8_t> stg_blocks_in_use(void)
+{
+	McStage *st = mcio_stage;
+	int ppc = MCIO_CLUSTERSIZE / st->pagesize;
+	int cpb = st->ppb / ppc;
+	uint8_t erase_byte = (st->flags & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
+	std::vector<uint8_t> used(st->blocks, 0), fallback(st->blocks, 0);
+	static uint8_t sb[MCIO_CLUSTERSIZE], ic[MCIO_CLUSTERSIZE], fc[MCIO_CLUSTERSIZE];
+
+	for (int b = 0; b < st->blocks; b++)
+		if (st->known[b])
+			for (size_t i = 0; i < st->orig[b].size() && !fallback[b]; i++)
+				fallback[b] = (st->orig[b][i] != erase_byte);
+
+	if (stg_cluster_orig(0, sb) != 0 || memcmp(sb, SUPERBLOCK_MAGIC, 28) != 0)
+		return fallback;
+	uint32_t alloc_offset = read_le_uint32(sb + 0x34);
+	uint32_t alloc_end = read_le_uint32(sb + 0x38);
+	uint32_t clusters = read_le_uint32(sb + 0x30);
+	if (alloc_offset >= clusters || alloc_end > clusters)
+		return fallback;
+	for (uint32_t c = 0; c < alloc_offset; c++)
+		used[c / cpb] = 1;	/* header, file table */
+
+	uint32_t per = MCIO_CLUSTERSIZE / 4;
+	for (uint32_t rel = 0; rel < alloc_end; rel += per) {
+		uint32_t fat_index = rel / per;
+		uint32_t ifc = read_le_uint32(sb + 0x50 + (fat_index / per) * 4);
+		if (ifc >= clusters || stg_cluster_orig((int)ifc, ic) != 0)
+			return fallback;
+		uint32_t fatc = read_le_uint32(ic + (fat_index % per) * 4);
+		if (fatc >= clusters || stg_cluster_orig((int)fatc, fc) != 0)
+			return fallback;
+		for (uint32_t j = 0; j < per && rel + j < alloc_end; j++) {
+			uint32_t e = read_le_uint32(fc + j * 4);
+			if ((e & 0x80000000) && e != 0xfffffffd)	/* in use (0xfffffffd = damaged, never used) */
+				used[(rel + j + alloc_offset) / cpb] = 1;
+		}
+	}
+	return used;
+}
+
 /*
  * Order the blocks to write so that stopping part-way (a pulled cable, a
  * failing block) leaves the card consistent: brand-new data first (nothing
  * points to it yet), then other changed blocks, then the file table, and the
  * root folder last, since that is what makes the new saves appear.
  */
-static void stg_order_for_safety(std::vector<int> &todo, int b2)
+static void stg_order_for_safety(std::vector<int> &todo, int b2, const std::vector<uint8_t> &inuse)
 {
 	McStage *st = mcio_stage;
 	int ppc = MCIO_CLUSTERSIZE / st->pagesize;
@@ -4834,15 +4952,9 @@ static void stg_order_for_safety(std::vector<int> &todo, int b2)
 
 	/* a block that was empty before holds only new data that nothing on the old card
 	 * points to, so it always goes first, whatever it holds (new saves, new folder space) */
-	uint8_t erase_byte = (st->flags & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
-	for (size_t k = 0; k < todo.size(); k++) {
-		int b = todo[k], blank = 1;
-		if (st->known[b])
-			for (size_t i = 0; i < st->orig[b].size() && blank; i++)
-				blank = (st->orig[b][i] == erase_byte);
-		if (blank)
-			rank[b] = 0;	/* was empty before: holds only new data nothing points to yet */
-	}
+	for (size_t k = 0; k < todo.size(); k++)
+		if (!inuse[todo[k]])
+			rank[todo[k]] = 0;	/* wasn't in use before: holds only new data nothing points to yet */
 
 	std::stable_sort(todo.begin(), todo.end(), [&rank](int a, int b) { return rank[a] < rank[b]; });
 }
@@ -4891,6 +5003,7 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 	st->dirty.assign(st->blocks, 0);
 	st->error = 0;
 	mcio_stage = st;
+	mcio_copy_problem[0] = 0;
 
 	/* 1. do the whole copy against memory */
 	mcio_stage_active = 1;
@@ -4929,7 +5042,8 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 				todo.erase(todo.begin() + k);
 				break;
 			}
-		stg_order_for_safety(todo, b2);
+		std::vector<uint8_t> inuse = stg_blocks_in_use();
+		stg_order_for_safety(todo, b2, inuse);
 		static uint8_t rpage[1024], rspare[32];
 		for (size_t k = 0; k < todo.size() && r >= 0; k++) {
 			int b = todo[k], good = 0;
@@ -4939,18 +5053,14 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 			 * new contents first go to backup block 1 with a marker in backup block 2,
 			 * so if writing stops part-way the PS2 (or AnthonyPS2) finishes the job
 			 * from the backup the next time it reads the card */
-			int held_data = 0;
-			if (st->known[b] && b != b2)
-				for (size_t i = 0; i < st->orig[b].size() && !held_data; i++)
-					held_data = (st->orig[b][i] != erase_byte);
+			int held_data = inuse[b] && b != b2;	/* the old file system was using this block */
 			int backup_ok = !(held_data && b1 >= 0);
 			for (int attempt = 0; attempt < 2 && !backup_ok; attempt++) {
 				static uint8_t marker[1024], mspare[32];
 				memset(marker, erase_byte, ps);
 				append_le_uint32(marker, (uint32_t)b | 0x80000000);
 				mcio_mcCalcPageEcc(marker, mspare, ps);
-				backup_ok = (Card_EraseBlock(b2, NULL, NULL) == sceMcResSucceed)
-					&& (Card_EraseBlock(b1, NULL, NULL) == sceMcResSucceed)
+				backup_ok = stg_erase(b2) && stg_erase(b1)
 					&& (Card_WritePageData(b2 * bs, marker, mspare) == sceMcResSucceed)
 					&& (stg_write_pages(b1, &st->cur[b][0]) == 0)
 					&& (stg_verify_pages(b1, &st->cur[b][0], rpage, rspare) == 0)
@@ -4959,12 +5069,17 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 			/* only touch the real block once its backup is safely in place; if writing
 			 * it fails, the marker stays so the next mount restores it from the backup */
 			for (int attempt = 0; attempt < 2 && backup_ok && !good; attempt++)
-				good = (Card_EraseBlock(b, NULL, NULL) == sceMcResSucceed)
+				good = stg_erase(b)
 					&& (stg_write_pages(b, &st->cur[b][0]) == 0)
 					&& (stg_verify_pages(b, &st->cur[b][0], rpage, rspare) == 0);
 			if (good && held_data && b1 >= 0)
-				good = (Card_EraseBlock(b2, NULL, NULL) == sceMcResSucceed);	/* done: clear the marker */
+				good = stg_erase(b2);	/* done: clear the marker */
 			if (!good) {
+				char detail[256];
+				snprintf(detail, sizeof(detail), "%s (writing %s block %d, the %d%s of %d blocks to write)",
+					mcio_copy_problem, (held_data && b1 >= 0) ? "protected" : "new-data", b,
+					(int)k + 1, (k == 0) ? "st" : (k == 1) ? "nd" : (k == 2) ? "rd" : "th", (int)todo.size());
+				snprintf(mcio_copy_problem, sizeof(mcio_copy_problem), "%s", detail);
 				*failedBlock = b;
 				r = MCIO_COPY_WRITE_ERROR;
 			}
