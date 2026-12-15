@@ -638,19 +638,44 @@ BOOL WriteToFile()
 	return TRUE;
 }
 
+//残り時間の目安 (" - about 12 min left")。段階の開始時に start=TRUE で呼ぶ
+static void TimeLeft(TCHAR *out, size_t outLen, int done, int total, BOOL start)
+{
+	static ULONGLONG t0 = 0;
+	static int done0 = 0;
+	out[0] = 0;
+	if (start || t0 == 0)
+	{
+		t0 = GetTickCount64();
+		done0 = done;
+		return;
+	}
+	ULONGLONG el = GetTickCount64() - t0;
+	int did = done - done0;
+	if (did <= 0 || el < 5000 || done >= total)
+		return;
+	ULONGLONG left = el * (ULONGLONG)(total - done) / (ULONGLONG)did / 1000;	//秒
+	if (left >= 90)
+		_stprintf_s(out, outLen, _T(" - about %d min left"), (int)((left + 30) / 60));
+	else
+		_tcscpy_s(out, outLen, _T(" - less than 2 min left"));
+}
+
 //PS2メモリーカードをフォーマットする(Memory Card Annihilatorの「Format」に相当)
 static int g_fmtLastStage = 0;
 static void FormatProgress(int stage, int done, int total)
 {
-	if (stage != g_fmtLastStage || done <= 1)
+	BOOL newStage = (stage != g_fmtLastStage || done <= 1);
+	if (newStage)
 	{
 		SetProgressBar(total);
 		g_fmtLastStage = stage;
 	}
 	SetProgressBarPos(done);
-	TCHAR status[128];
+	TCHAR status[160], left[48];
+	TimeLeft(left, sizeof(left) / sizeof(left[0]), done, total, newStage);
 	if (stage == 1)
-		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Testing block %d of %d..."), done, total);
+		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Testing block %d of %d%s"), done, total, left);
 	else if (stage == 3)
 		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Checking the card's real size: block %d of %d..."), done, total);
 	else
@@ -669,9 +694,10 @@ BOOL FormatCard()
 	}
 	int answer = MessageBox(m_hWnd,
 		_T("Test every block of the card for damage first?\n\n")
-		_T("Yes - Full format: finds damaged areas and keeps saves off them. ")
-		_T("Recommended for used or second-hand cards. Takes about one and a half times as long as writing a whole card image with 'to Card'.\n\n")
-		_T("No - Quick format: the same as formatting on a PS2. Much faster."),
+		_T("Yes - Full format: tests every block, finds damaged areas and keeps saves off them. ")
+		_T("Do this once for a new, used or second-hand card. It is slow: an hour or more for a 128MB card.\n\n")
+		_T("No - Quick format: takes a minute or so. It keeps every damaged area an earlier full format found, ")
+		_T("so once a card has had one full format, a quick format is all it needs from then on."),
 		szTitle, MB_YESNOCANCEL | MB_ICONQUESTION);
 	if (answer == IDCANCEL)
 	{
@@ -786,13 +812,15 @@ BOOL FormatCard()
 static void AddSavesProgress(int stage, int done, int total, const char *name)
 {
 	static int lastStage = 0;
-	if (stage != lastStage || done == 0)
+	BOOL newStage = (stage != lastStage || done == 0);
+	if (newStage)
 	{
 		SetProgressBar(total > 0 ? total : 1);
 		lastStage = stage;
 	}
 	SetProgressBarPos(done);
-	TCHAR status[160];
+	TCHAR status[200], left[48];
+	TimeLeft(left, sizeof(left) / sizeof(left[0]), done, total, newStage);
 	if (stage == 1)
 	{
 		CA2T tname(name, 932);
@@ -800,7 +828,7 @@ static void AddSavesProgress(int stage, int done, int total, const char *name)
 	}
 	else
 	{
-		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Writing to card: block %d of %d - don't unplug"), done, total);
+		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Writing to card: block %d of %d%s - don't unplug"), done, total, left);
 	}
 	SetStatus(status);
 }

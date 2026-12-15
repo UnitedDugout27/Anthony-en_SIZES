@@ -1737,6 +1737,11 @@ static int Card_ReadCluster(int32_t cluster, struct MCCacheEntry **pmce)
 	return sceMcResSucceed;
 }
 
+/* during a format: blocks already known good (1) or damaged (2), so Sony's
+ * formatter doesn't test the same block over and over (it tests a whole block
+ * for every cluster it clears, 8 times per block, and ~270 times on 128MB) */
+static std::vector<uint8_t> *mcio_fmt_known = NULL;
+
 static int Card_WriteCluster(int32_t cluster, int32_t flag)
 {
 	register int r, i, j;
@@ -1755,6 +1760,18 @@ static int Card_WriteCluster(int32_t cluster, int32_t flag)
 			break;
 		if (read_le_uint32((uint8_t *)&mcdi->bad_block_list[i]) == block)
 			return 0;
+	}
+
+	if (flag && mcio_fmt_known && block >= 0 && block < (int32_t)mcio_fmt_known->size() && (*mcio_fmt_known)[block]) {
+		if ((*mcio_fmt_known)[block] == 2)
+			return 0;	/* damaged */
+		/* tested good already: clearing it is all that's left (the test ends erased) */
+		r = Card_EraseBlock(block, NULL, NULL);
+		if (r == sceMcResFailReplace)
+			return 0;
+		if (r != sceMcResSucceed)
+			return sceMcResChangedCard;
+		return 1;
 	}
 
 	if (flag) {
@@ -1838,6 +1855,8 @@ static int Card_WriteCluster(int32_t cluster, int32_t flag)
 					return 0;
 			}
 		}
+		if (mcio_fmt_known && block >= 0 && block < (int32_t)mcio_fmt_known->size())
+			(*mcio_fmt_known)[block] = 1;
 	}
 
 	return 1;
@@ -4314,9 +4333,10 @@ void mcio_mcFormatInfo(int *blocks, int *badLimit, int *realBlocks)
 int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int total), int *badBlocks, int *badCount)
 {
 	struct MCDevInfo *mcdi = (struct MCDevInfo *)&mcio_devinfo;
-	int32_t oldbad[32];
+	std::vector<int32_t> oldbad;
 	std::vector<int32_t> found;
-	int noldbad = 0, i, r;
+	int i, r;
+	uint32_t old_cpb = 0, old_cpc = 0;
 
 	if (badCount)
 		*badCount = 0;
@@ -4334,12 +4354,35 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 	if (r == sceMcResFailSetDeviceSpecs)
 		return sceMcResFailDetect;
 	if (r == sceMcResSucceed) {
+		old_cpb = read_le_uint32((uint8_t *)&mcdi->clusters_per_block);
+		old_cpc = read_le_uint32((uint8_t *)&mcdi->clusters_per_card);
 		for (i = 0; i < 32; i++) {
 			int32_t b = (int32_t)read_le_uint32((uint8_t *)&mcdi->bad_block_list[i]);
 			if (b < 0)
 				break;
-			oldbad[noldbad++] = b;
+			oldbad.push_back(b);
 		}
+		/* a full format marks every damaged block in the file table (the header's
+		 * list holds only 32): a quick format reads them back from there, so the
+		 * full test is only needed once per card */
+		if (!fullTest && old_cpb > 0) {
+			uint32_t alloc_offset = read_le_uint32((uint8_t *)&mcdi->alloc_offset);
+			uint32_t alloc_end = read_le_uint32((uint8_t *)&mcdi->alloc_end);
+			if (alloc_offset < old_cpc && alloc_end <= old_cpc) {
+				int32_t last = -1;
+				for (uint32_t k = 0; k < alloc_end; k++) {
+					int32_t e;
+					if (Card_GetFatEntry((int32_t)k, &e) != sceMcResSucceed)
+						break;	/* unreadable: keep what we have */
+					int32_t b = (int32_t)((k + alloc_offset) / old_cpb);
+					if ((uint32_t)e == 0xfffffffd && b != last) {
+						oldbad.push_back(b);
+						last = b;
+					}
+				}
+			}
+		}
+		Card_ClearCache();
 	}
 
 	/* take the geometry from the card itself, never from an old superblock
@@ -4360,6 +4403,7 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 
 	/* flash chips may ship with up to about 2% bad blocks; the header's list
 	 * holds 32, and every damaged block is also marked in the file table */
+	std::vector<uint8_t> fmt_known(blocks, 0);	/* 1 = tested good in this format, 2 = damaged */
 	int limit = blocks / 50;
 	if (limit < 16)
 		limit = 16;
@@ -4380,6 +4424,7 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 			else {
 				mcio_sigPage(i, sig, sigspare, pagesize, erase_byte);
 				Card_WritePageData(i * blocksize, sig, sigspare);
+				fmt_known[i] = 1;
 			}
 			if (progress)
 				progress(1, i + 1, blocks);
@@ -4410,13 +4455,14 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 				return MCIO_FMT_FAKE_SIZE;
 		}
 	}
-	else {
-		for (i = 0; i < noldbad; i++)
-			if (oldbad[i] < blocks)
-				found.push_back(oldbad[i]);
+	else if (old_cpb == clusters_per_block && old_cpc == clusters_per_card) {
+		for (size_t k = 0; k < oldbad.size(); k++)
+			if (oldbad[k] >= 0 && oldbad[k] < blocks)
+				found.push_back(oldbad[k]);
 	}
 
 	std::sort(found.begin(), found.end());	/* lowest first: those matter most to the formatter */
+	found.erase(std::unique(found.begin(), found.end()), found.end());
 	int nfound = (int)found.size();
 	if (badCount)
 		*badCount = nfound;
@@ -4442,7 +4488,11 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 		progress(2, 0, 1);
 	Card_InitCache();
 	Card_ClearCache();
+	for (i = 0; i < nfound; i++)
+		fmt_known[found[i]] = 2;
+	mcio_fmt_known = &fmt_known;
 	r = Card_Format();
+	mcio_fmt_known = NULL;
 	if (r != sceMcResSucceed) {
 		if (progress)
 			progress(2, 1, 1);
@@ -5043,6 +5093,73 @@ static int stg_cluster_orig(int cluster, uint8_t *out)
 }
 
 /*
+ * Blocks whose every cluster is free in the card's file table hold nothing
+ * that matters: instead of reading them from the card (16 page reads each),
+ * treat them as blank. Sony's code only ever erases such a block before
+ * writing it, so whatever leftovers are really there make no difference.
+ * Saves reading most of the card when copying onto an empty one.
+ */
+static void stg_presume_free_blocks(void)
+{
+	McStage *st = mcio_stage;
+	int ppc = MCIO_CLUSTERSIZE / st->pagesize;
+	int cpb = st->ppb / ppc;
+	uint8_t erase_byte = (st->flags & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
+	static uint8_t sb[MCIO_CLUSTERSIZE], ic[MCIO_CLUSTERSIZE], fc[MCIO_CLUSTERSIZE];
+	if (cpb <= 0)
+		return;
+
+	stg_load(0);
+	if (st->error || stg_cluster_orig(0, sb) != 0 || memcmp(sb, SUPERBLOCK_MAGIC, 28) != 0)
+		return;
+	uint32_t alloc_offset = read_le_uint32(sb + 0x34);
+	uint32_t alloc_end = read_le_uint32(sb + 0x38);
+	uint32_t clusters = read_le_uint32(sb + 0x30);
+	if (read_le_uint16(sb + 0x28) != st->pagesize || read_le_uint16(sb + 0x2a) != ppc
+		|| read_le_uint16(sb + 0x2c) != st->ppb || clusters != (uint32_t)st->blocks * cpb
+		|| alloc_offset >= clusters || alloc_end > clusters - alloc_offset)
+		return;	/* doesn't describe this card: read everything */
+
+	std::vector<uint8_t> used(st->blocks, 0);
+	for (uint32_t c = 0; c < alloc_offset; c++)
+		used[c / cpb] = 1;	/* header, file table */
+	for (uint32_t c = alloc_offset + alloc_end; c < clusters; c++)
+		used[c / cpb] = 1;	/* backup blocks, anything past the save area */
+	uint32_t per = MCIO_CLUSTERSIZE / 4;
+	for (uint32_t rel = 0; rel < alloc_end; rel += per) {
+		uint32_t fat_index = rel / per;
+		if (fat_index / per >= 32)
+			return;
+		uint32_t ifc = read_le_uint32(sb + 0x50 + (fat_index / per) * 4);
+		if (ifc >= clusters)
+			return;
+		stg_load((int)(ifc * ppc / st->ppb));
+		if (st->error || stg_cluster_orig((int)ifc, ic) != 0)
+			return;
+		uint32_t fatc = read_le_uint32(ic + (fat_index % per) * 4);
+		if (fatc >= clusters)
+			return;
+		stg_load((int)(fatc * ppc / st->ppb));
+		if (st->error || stg_cluster_orig((int)fatc, fc) != 0)
+			return;
+		for (uint32_t j = 0; j < per && rel + j < alloc_end; j++) {
+			uint32_t e = read_le_uint32(fc + j * 4);
+			if ((e & 0x80000000) && e != 0xfffffffd)	/* in use (Sony: free = top bit clear) */
+				used[(rel + j + alloc_offset) / cpb] = 1;
+		}
+	}
+	used[(alloc_offset + read_le_uint32(sb + 0x3c)) / cpb] = 1;	/* the root folder, always */
+	for (int b = 0; b < st->blocks; b++) {
+		if (used[b] || st->loaded[b])
+			continue;
+		st->cur[b].assign((size_t)st->ppb * st->stride, erase_byte);
+		st->orig[b] = st->cur[b];
+		st->loaded[b] = 1;
+		st->known[b] = 1;
+	}
+}
+
+/*
  * Which blocks held data the card's file system was using before the copy:
  * the header and file table area, and every block with a cluster in use in the
  * old file table. Other blocks may still hold old leftovers (a quick format
@@ -5209,6 +5326,9 @@ int mcio_mcCopySavesToCard(const uint8_t *img, uint64_t len,
 	mcio_stage = st;
 	mcio_copy_problem[0] = 0;
 	mcio_copy_note[0] = 0;
+
+	/* blocks the card's file table says are empty needn't be read */
+	stg_presume_free_blocks();
 
 	/* 1. do the whole copy against memory */
 	mcio_stage_active = 1;
