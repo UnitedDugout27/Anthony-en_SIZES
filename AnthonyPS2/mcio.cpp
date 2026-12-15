@@ -4230,8 +4230,16 @@ static int mcio_mcTestBlock(int32_t block)
 	static uint8_t wpage[1024], wspare[32], rpage[1024], rspare[32];
 	int i, attempt;
 
-	for (attempt = 0; attempt < 2; attempt++) {	/* a second try, so a USB hiccup isn't mistaken for damage */
+	int eccbytes = (pagesize >> 7) * 3;	/* the spare bytes Sony's driver uses */
+	(void)sparesize;
+	for (attempt = 0; attempt < 3; attempt++) {	/* more tries, so a USB hiccup isn't mistaken for damage */
 		int good = 1;
+		if (attempt == 2) {	/* last try: a fresh handshake first */
+			CardAuth_Reset();
+			Card_Authentificate();
+			Card_Validate();
+			Card_SetTerminationCode();
+		}
 		if (Card_EraseBlock(block, NULL, NULL) != sceMcResSucceed)
 			good = 0;
 
@@ -4245,7 +4253,7 @@ static int mcio_mcTestBlock(int32_t block)
 		for (i = 0; good && i < blocksize; i++) {
 			if (Card_ReadPageData(block * blocksize + i, rpage, rspare) != sceMcResSucceed
 				|| memcmp(rpage, wpage, pagesize) != 0
-				|| ((mcdi->cardflags & CF_USE_ECC) && memcmp(rspare, wspare, sparesize) != 0))
+				|| ((mcdi->cardflags & CF_USE_ECC) && memcmp(rspare, wspare, eccbytes) != 0))
 				good = 0;
 		}
 
@@ -4267,6 +4275,31 @@ static int mcio_mcTestBlock(int32_t block)
 	return 0;
 }
 
+/* the first page of each block gets "this is block N" during a full format, to
+ * catch cards that are smaller than they claim and wrap around */
+static void mcio_sigPage(int32_t block, uint8_t *page, uint8_t *spare, int pagesize, uint8_t erase_byte)
+{
+	memset(page, erase_byte, pagesize);
+	memcpy(page, "AnthonyPS2 block", 16);
+	append_le_uint32(page + 16, (uint32_t)block);
+	append_le_uint32(page + 20, ~(uint32_t)block);
+	mcio_mcCalcPageEcc(page, spare, pagesize);
+}
+
+static int mcio_fmt_blocks = 0, mcio_fmt_limit = 0, mcio_fmt_real_blocks = 0;
+
+/* details of the last format: blocks on the card, how many damaged blocks it
+ * may have, and (if it wraps around) how many blocks it really has */
+void mcio_mcFormatInfo(int *blocks, int *badLimit, int *realBlocks)
+{
+	if (blocks)
+		*blocks = mcio_fmt_blocks;
+	if (badLimit)
+		*badLimit = mcio_fmt_limit;
+	if (realBlocks)
+		*realBlocks = mcio_fmt_real_blocks;
+}
+
 /*
  * mcio_mcFormatCard: format a PS2 memory card the way a PS2 does (Sony's own
  * formatting logic), whether or not it is formatted, corrupted, or holds a
@@ -4281,11 +4314,13 @@ static int mcio_mcTestBlock(int32_t block)
 int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int total), int *badBlocks, int *badCount)
 {
 	struct MCDevInfo *mcdi = (struct MCDevInfo *)&mcio_devinfo;
-	int32_t oldbad[32], found[32];
-	int noldbad = 0, nfound = 0, i, r;
+	int32_t oldbad[32];
+	std::vector<int32_t> found;
+	int noldbad = 0, i, r;
 
 	if (badCount)
 		*badCount = 0;
+	mcio_fmt_blocks = mcio_fmt_limit = mcio_fmt_real_blocks = 0;
 
 	/* full handshake, also for cards that only answer after it */
 	CardAuth_Reset();
@@ -4321,34 +4356,74 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 		|| clusters_per_block == 0 || clusters_per_card < clusters_per_block * 4)
 		return MCIO_FMT_BAD_GEOMETRY;
 	int32_t blocks = clusters_per_card / clusters_per_block;
+	uint8_t erase_byte = (mcdi->cardflags & CF_ERASE_ZEROES) ? 0x00 : 0xFF;
+
+	/* flash chips may ship with up to about 2% bad blocks; the header's list
+	 * holds 32, and every damaged block is also marked in the file table */
+	int limit = blocks / 50;
+	if (limit < 16)
+		limit = 16;
+	mcio_fmt_blocks = blocks;
+	mcio_fmt_limit = limit;
 
 	/* a full format tests every block; a quick one keeps the old list, as a PS2 does */
 	if (fullTest) {
+		static uint8_t sig[1024], sigspare[32], rpage[1024], rspare[32];
+		std::vector<uint8_t> isbad(blocks, 0);
 		for (i = 0; i < blocks; i++) {
 			if (!mcio_mcTestBlock(i)) {
-				if (nfound < 32)
-					found[nfound] = i;
-				nfound++;
-				if (i == 0 || nfound > 16)
+				found.push_back(i);
+				isbad[i] = 1;
+				if (i == 0 || (int)found.size() > limit)
 					break;	/* the card can't be used, no point testing the rest */
+			}
+			else {
+				mcio_sigPage(i, sig, sigspare, pagesize, erase_byte);
+				Card_WritePageData(i * blocksize, sig, sigspare);
 			}
 			if (progress)
 				progress(1, i + 1, blocks);
+		}
+		/* read every block's "this is block N" back: a card that is really smaller
+		 * wraps around, so a later block's write lands on an earlier block */
+		if (!found.empty() && (found[0] == 0 || (int)found.size() > limit)) {
+			/* already decided */
+		}
+		else {
+			for (i = 0; i < blocks; i++) {
+				if (progress && (i % 64 == 0 || i == blocks - 1))
+					progress(3, i + 1, blocks);
+				if (isbad[i])
+					continue;
+				if (Card_ReadPageData(i * blocksize, rpage, rspare) != sceMcResSucceed)
+					continue;	/* a read hiccup here isn't proof of anything */
+				if (memcmp(rpage, "AnthonyPS2 block", 16) != 0)
+					continue;
+				int32_t says = (int32_t)read_le_uint32(rpage + 16);
+				if (says != i && says > i && (uint32_t)says == ~read_le_uint32(rpage + 20)) {
+					/* the smallest wrap distance is the real size (several copies can overlap) */
+					if (mcio_fmt_real_blocks == 0 || says - i < mcio_fmt_real_blocks)
+						mcio_fmt_real_blocks = says - i;
+				}
+			}
+			if (mcio_fmt_real_blocks > 0)
+				return MCIO_FMT_FAKE_SIZE;
 		}
 	}
 	else {
 		for (i = 0; i < noldbad; i++)
 			if (oldbad[i] < blocks)
-				found[nfound++] = oldbad[i];
+				found.push_back(oldbad[i]);
 	}
 
+	std::sort(found.begin(), found.end());	/* lowest first: those matter most to the formatter */
+	int nfound = (int)found.size();
 	if (badCount)
 		*badCount = nfound;
 	for (i = 0; badBlocks && i < nfound && i < 32; i++)
 		badBlocks[i] = found[i];
 
-	/* the file system can avoid at most 16 damaged blocks */
-	if (nfound > 16)
+	if (nfound > limit)
 		return MCIO_FMT_TOO_MANY_BAD;
 	for (i = 0; i < nfound; i++)
 		if (found[i] == 0)
@@ -4368,10 +4443,33 @@ int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int to
 	Card_InitCache();
 	Card_ClearCache();
 	r = Card_Format();
-	if (progress)
-		progress(2, 1, 1);
-	if (r != sceMcResSucceed)
+	if (r != sceMcResSucceed) {
+		if (progress)
+			progress(2, 1, 1);
 		return r;
+	}
+
+	/* Sony's formatter only looks at the first 16 damaged blocks of the list:
+	 * mark every damaged block's clusters as damaged in the file table, so
+	 * neither a PS2 nor AnthonyPS2 ever puts a save there */
+	{
+		uint32_t alloc_offset = read_le_uint32((uint8_t *)&mcdi->alloc_offset);
+		uint32_t alloc_end = read_le_uint32((uint8_t *)&mcdi->alloc_end);
+		for (i = 0; i < nfound; i++) {
+			for (uint32_t c = (uint32_t)found[i] * clusters_per_block; c < (uint32_t)(found[i] + 1) * clusters_per_block; c++) {
+				if (c < alloc_offset || c - alloc_offset >= alloc_end || c == alloc_offset)
+					continue;	/* (never the root folder's first cluster) */
+				r = Card_SetFatEntry((int32_t)(c - alloc_offset), (int32_t)0xfffffffd);
+				if (r != sceMcResSucceed)
+					return r;
+			}
+		}
+		r = Card_FlushMCCache();
+		if (progress)
+			progress(2, 1, 1);
+		if (r != sceMcResSucceed)
+			return r;
+	}
 
 	/* read it back the way AnthonyPS2 and a PS2 detect a card */
 	Card_ClearCache();

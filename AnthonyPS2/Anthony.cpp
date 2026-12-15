@@ -651,6 +651,8 @@ static void FormatProgress(int stage, int done, int total)
 	TCHAR status[128];
 	if (stage == 1)
 		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Testing block %d of %d..."), done, total);
+	else if (stage == 3)
+		_stprintf_s(status, sizeof(status) / sizeof(status[0]), _T("Checking the card's real size: block %d of %d..."), done, total);
 	else
 		_tcscpy_s(status, sizeof(status) / sizeof(status[0]), _T("Writing the file system..."));
 	SetStatus(status);
@@ -697,10 +699,7 @@ BOOL FormatCard()
 
 	//結果表示用にカードの容量を取得
 	int pagesize = 0, blocksize = 0, cardsize = 0, cardflags = 0;
-	if (r == 0)
-	{
-		mcio_mcGetRawInfo(&pagesize, &blocksize, &cardsize, &cardflags);
-	}
+	mcio_mcGetRawInfo(&pagesize, &blocksize, &cardsize, &cardflags);	//成功時も失敗時も、カードが申告する容量を取得
 	usbd_detach_device();
 	SetStatus(NULL);
 
@@ -711,6 +710,14 @@ BOOL FormatCard()
 		_stprintf_s(one, sizeof(one) / sizeof(one[0]), i == 0 ? _T("%d") : _T(", %d"), bad[i]);
 		_tcscat_s(badText, sizeof(badText) / sizeof(badText[0]), one);
 	}
+	if (nbad > 32)
+	{
+		TCHAR more[48];
+		_stprintf_s(more, sizeof(more) / sizeof(more[0]), _T(" and %d more"), nbad - 32);
+		_tcscat_s(badText, sizeof(badText) / sizeof(badText[0]), more);
+	}
+	int fmtBlocks = 0, fmtLimit = 0, fmtReal = 0;
+	mcio_mcFormatInfo(&fmtBlocks, &fmtLimit, &fmtReal);
 
 	TCHAR msg[1024];
 	if (r == 0)
@@ -739,8 +746,19 @@ BOOL FormatCard()
 	if (r == MCIO_FMT_TOO_MANY_BAD)
 	{
 		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
-			_T("The card was NOT formatted.\n\nMore than 16 damaged blocks were found (%s, ...). ")
-			_T("A PS2 memory card can only work around 16, so this card is too damaged to use."), badText);
+			_T("The card was NOT formatted.\n\nMore than %d of its %d blocks are damaged (%s). ")
+			_T("Memory chips can have up to about 2%% bad blocks; this card has more than that, so it isn't reliable enough to use."),
+			fmtLimit, fmtBlocks, badText);
+	}
+	else if (r == MCIO_FMT_FAKE_SIZE)
+	{
+		int claimed = cardsize > 0 ? cardsize / (1024 * 1024) : 0;
+		_stprintf_s(msg, sizeof(msg) / sizeof(msg[0]),
+			_T("The card was NOT formatted.\n\nThis card isn't really as big as it claims. ")
+			_T("It only has %d blocks: writing past that wraps around and overwrites the start of the card, ")
+			_T("so saves would be lost if it were formatted at its claimed size of %d blocks.\n\n")
+			_T("It behaves like a %d MB card."),
+			fmtReal, fmtBlocks, fmtBlocks > 0 && claimed > 0 ? (int)((long long)claimed * fmtReal / fmtBlocks) : 0);
 	}
 	else if (r == MCIO_FMT_BLOCK0_BAD)
 	{

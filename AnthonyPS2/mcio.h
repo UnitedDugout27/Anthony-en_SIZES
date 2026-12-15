@@ -75,9 +75,11 @@ int mcio_mcWriteBlock(int block, uint8_t **pagedata, uint8_t **eccbuf);
 int mcio_mcUnformat(void);
 int mcio_mcFormat(void);
 int mcio_mcFormatCard(int fullTest, void (*progress)(int stage, int done, int total), int *badBlocks, int *badCount);
-#define MCIO_FMT_TOO_MANY_BAD	(-200)	/* more than 16 damaged blocks */
+#define MCIO_FMT_TOO_MANY_BAD	(-200)	/* more damaged blocks than a card may have (about 2%) */
 #define MCIO_FMT_BLOCK0_BAD	(-201)	/* block 0 (the superblock) is damaged */
 #define MCIO_FMT_BAD_GEOMETRY	(-202)	/* the card reported an unusable size/layout */
+#define MCIO_FMT_FAKE_SIZE	(-203)	/* the card is smaller than it claims and wraps around */
+void mcio_mcFormatInfo(int *blocks, int *badLimit, int *realBlocks);
 
 /* copying saves from a .ps2 image onto a card, one save at a time */
 #define MCIO_COPY_DONE            0	/* copied and checked */
